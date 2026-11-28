@@ -12,7 +12,7 @@
   {"id": "sharesies-sync", "why": "Sharesies: shares and money"}
  ],
  "doors": {
-  "coding-console": "https://cc.testtagrepair.co.nz/"
+  "coding-console": "https://andrew-aspire-x3900.tail07cae5.ts.net:18842/"
  },
  "apps": [
   {"id": "marketplace-fork", "pc": "Main PC", "port": 4100, "https": 14100},
