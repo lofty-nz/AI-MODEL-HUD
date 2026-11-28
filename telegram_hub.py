@@ -15,6 +15,10 @@
   first with the hub's Whisper (the same speech-to-text as the 🎤 buttons). TTR uses this for leads:
   "send" emails the draft, anything else rewrites it.
 
+- 📷 Photos, videos and files you send the bot are downloaded into ~/.local/state/aihub/telegram-files and
+  shown on the Telegram tab with a ⬇ Download button (GET /api/telegram/file/<name>). A message with a file
+  stays in the hub: it isn't passed on to an app, so its caption can't be taken as an answer to a lead.
+
 Token and linked chats: ~/.config/aihub/telegram.json (owner-only). Message log:
 ~/.local/state/aihub/telegram-log.json. Only standard-library Python.
 """
@@ -39,7 +43,8 @@ MAX_TEXT = 4000             # Telegram's limit is 4096
 HELP = ("I'm AI Hub's messenger. I'll message you here when something needs you, such as a new lead "
         "in the TTR app; the button under each message opens it. To answer a lead, reply to its message "
         "(or just send your next message), typed or as a 🎤 voice message: say “send” to email the draft, "
-        "or tell me what to change and the AI rewrites it. Everything shows on the hub's Telegram tab.")
+        "or tell me what to change and the AI rewrites it. 📷 Photos and files you send me are saved, with a "
+        "Download button, on the hub's Telegram tab (they're not passed on to TTR). Everything shows on that tab.")
 REPLY_URL = re.compile(r"^http://(127\.0\.0\.1|localhost)(:\d+)?/[^\s]*$")   # answers only go to apps on this PC
 HUB_CONFIG = os.path.expanduser("~/.config/aihub/config.json")
 # "telegram_default_url" in the hub's config: where a message that isn't a reply goes (after Whisper), e.g. TTR's
@@ -47,6 +52,33 @@ HUB_CONFIG = os.path.expanduser("~/.config/aihub/config.json")
 # takes answers (up to a day old), as before.
 ANSWER_WINDOW = 24 * 3600   # a message that isn't a reply goes to the latest one that takes answers, up to a day old
 MAX_VOICE = 20 * 1024 * 1024
+FILES = os.path.join(STATE_DIR, "telegram-files")   # photos and files you sent the bot
+MAX_FILE = 20 * 1024 * 1024  # the most a bot may download from Telegram
+FILE_NAME = re.compile(r"^[\w-]+\.[A-Za-z0-9]{1,8}$")   # how a kept file is named on disk (no paths)
+SHOW_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp",
+              ".gif": "image/gif", ".mp4": "video/mp4"}   # shown on the page; anything else is download-only
+
+
+def _safe_name(name, fallback="file"):
+    """A file name that's fine to offer as a download: no folders, no odd characters."""
+    name = re.sub(r"[^\w.() -]+", "_", os.path.basename(str(name or "")).strip())[:120].strip(" .")
+    return name or fallback
+
+
+def _attachments(msg):
+    """What a message carries that we keep: [{file_id, size, label, kind}]. A photo comes in several sizes;
+    the biggest is the original."""
+    out = []
+    if msg.get("photo"):
+        p = max(msg["photo"], key=lambda s: ((s.get("width") or 0) * (s.get("height") or 0), s.get("file_size") or 0))
+        out.append({"file_id": p["file_id"], "size": p.get("file_size") or 0, "label": "photo", "kind": "photo"})
+    for kind in ("document", "video", "animation", "video_note"):
+        d = msg.get(kind)
+        if d and d.get("file_id"):
+            out.append({"file_id": d["file_id"], "size": d.get("file_size") or 0,
+                        "label": d.get("file_name") or kind.replace("_", " "), "kind": kind})
+            break    # Telegram sends an animation as a document too: keep one copy
+    return out
 
 
 class TelegramError(ValueError):
@@ -121,6 +153,13 @@ class Telegram:
 
     def _save_log(self):
         os.makedirs(STATE_DIR, exist_ok=True)
+        for e in self.log[:-KEEP]:         # messages falling off the log take their files with them
+            for f in e.get("files") or []:
+                if FILE_NAME.match(str(f.get("name") or "")):
+                    try:
+                        os.remove(os.path.join(FILES, f["name"]))
+                    except OSError:
+                        pass
         self.log = self.log[-KEEP:]
         tmp = LOG + ".tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -337,12 +376,21 @@ class Telegram:
             self._say(chat, HELP)
             return
         voice = msg.get("voice") or msg.get("audio")
-        what = ("📷 a photo" if msg.get("photo") else "📎 " + ((msg.get("document") or {}).get("file_name") or "a file")
-                if msg.get("document") else "🎤 a voice message" if voice else "")
+        files = _attachments(msg)
         c = msg.get("chat") or {}
         entry = {"id": "in%d" % msg.get("message_id", 0) + "-%d" % chat, "ts": msg.get("date") or time.time(), "dir": "in",
-                 "text": (text + ("\n" if text and what else "") + what)[:MAX_TEXT] or "(something I can't show)",
                  "from": c.get("first_name") or ""}
+        if files:   # kept in the hub, not passed on: a caption like "M500 keyboard" isn't an answer to a lead
+            entry["text"] = text[:MAX_TEXT]
+            entry["files"] = [{"label": _safe_name(f["label"]), "kind": f["kind"], "size": f["size"], "pending": True}
+                              for f in files]
+            with self.lock:
+                self.log.append(entry)
+                self._save_log()
+            threading.Thread(target=self._keep_files, args=(chat, msg, entry, files), daemon=True).start()
+            return
+        what = "🎤 a voice message" if voice else ""
+        entry["text"] = (text + ("\n" if text and what else "") + what)[:MAX_TEXT] or "(something I can't show)"
         target = self._answer_target(chat, msg)
         if target:
             entry["to"] = target.get("key") or target["id"]
@@ -390,6 +438,77 @@ class Telegram:
         except OSError as e:
             raise TelegramError(f"couldn't download it ({e})")
         return self.transcribe(audio)
+
+    # ---------------------------------------------------------------- photos and files you send
+    def _download(self, file_id, limit=MAX_FILE):
+        """A file's bytes and its Telegram path (which has the right extension, e.g. photos/file_3.jpg)."""
+        f = self._call("getFile", file_id=file_id)
+        try:
+            with urllib.request.urlopen(f"{API}/file/bot{self.cfg['token']}/{f['file_path']}", timeout=120) as r:
+                data = r.read(limit + 1)
+        except OSError as e:
+            raise TelegramError(f"couldn't download it ({e})")
+        if len(data) > limit:
+            raise TelegramError("it's bigger than 20 MB")
+        return data, f.get("file_path") or ""
+
+    def keep_files(self, chat, msg, entry, files):
+        """Download a message's photos/files into FILES and fill in entry["files"]. Also used to fetch a
+        message again later (see recover())."""
+        os.makedirs(FILES, mode=0o700, exist_ok=True)
+        done, notes = [], []
+        for i, f in enumerate(files):
+            item = {"label": _safe_name(f["label"]), "kind": f["kind"], "size": f["size"]}
+            try:
+                if f["size"] > MAX_FILE:
+                    raise TelegramError("it's bigger than 20 MB, the most Telegram lets a bot download")
+                data, tpath = self._download(f["file_id"])
+                ext = (os.path.splitext(tpath)[1] or os.path.splitext(item["label"])[1] or ".bin").lower()
+                if not re.fullmatch(r"\.[a-z0-9]{1,8}", ext):
+                    ext = ".bin"
+                if item["label"] in ("photo", "video", "animation", "video note"):
+                    stamp = time.strftime("%Y-%m-%d %H.%M", time.localtime(entry.get("ts") or time.time()))
+                    item["label"] = f"Telegram {item['label']} {stamp}{ext}"
+                name = "%d-%d-%d%s" % (msg.get("message_id", 0), abs(chat), i, ext)
+                tmp = os.path.join(FILES, name + ".part")
+                with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as out:
+                    out.write(data)
+                os.replace(tmp, os.path.join(FILES, name))
+                item.update(name=name, size=len(data), show=ext in SHOW_TYPES)
+            except Exception as e:
+                item["error"] = str(e)
+                notes.append(f"{item['label']}: {e}")
+            done.append(item)
+        with self.lock:
+            entry["files"] = done
+            entry["edited"] = time.time()      # the page redraws the message
+            self._save_log()
+        return done, notes
+
+    def _keep_files(self, chat, msg, entry, files):
+        done, notes = self.keep_files(chat, msg, entry, files)
+        kept = [f for f in done if f.get("name")]
+        if kept:
+            what = ("📷 Photo" if len(kept) == 1 and kept[0]["kind"] == "photo" else
+                    f"📎 {len(kept)} files" if len(kept) > 1 else "📎 " + kept[0]["label"])
+            self._tell(chat, f"{what} saved. Download it from AI Hub → Telegram." +
+                       ("\n⚠ " + "; ".join(notes) if notes else ""))
+        else:
+            self._tell(chat, "⚠ I couldn't save that: " + "; ".join(notes))
+
+    def file_path(self, name):
+        """Where a kept file is, and how to serve it: (path, content type, download name, show inline).
+        ValueError for anything that isn't a file in the log."""
+        name = str(name or "")
+        if not FILE_NAME.match(name):
+            raise ValueError("No such file")
+        with self.lock:
+            item = next((f for e in self.log for f in e.get("files") or [] if f.get("name") == name), None)
+        path = os.path.join(FILES, name)
+        if not item or not os.path.isfile(path):
+            raise ValueError("No such file (it may have been tidied away)")
+        ext = os.path.splitext(name)[1].lower()
+        return path, SHOW_TYPES.get(ext, "application/octet-stream"), item.get("label") or name, ext in SHOW_TYPES
 
     def _tell(self, chat, text, target=None):
         """Answer in this chat. Answers about a lead take answers too (they go to the same place)."""

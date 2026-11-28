@@ -162,6 +162,7 @@ def read_gpu_work():
     except (OSError, RuntimeError, subprocess.TimeoutExpired):
         return {}
     per = {}
+    _pid_sm.clear()
     for line in out.splitlines():
         parts = line.split()
         if line.startswith("#") or len(parts) < 4 or parts[3] == "-":
@@ -170,6 +171,7 @@ def read_gpu_work():
             sm = float(parts[3])
         except ValueError:
             continue
+        _pid_sm[parts[1]] = max(_pid_sm.get(parts[1], 0), sm)
         cid = pid_container(parts[1])
         if cid:
             per[cid] = max(per.get(cid, 0), sm)
@@ -177,6 +179,8 @@ def read_gpu_work():
 
 
 _cpu_seen = {}   # container id -> (time, CPU microseconds used so far)
+_pid_sm = {}     # pid -> % of a card it is using, from the last read_gpu_work()
+_pid_vram = {}   # pid -> bytes of VRAM it holds (CUDA programs only), from the last read_gpu()
 
 
 def container_cpu(cid):
@@ -206,8 +210,13 @@ def read_gpu():
         u, t = line.split(",")
         used, total = used + float(u) * MIB, total + float(t) * MIB
     per = {}
+    _pid_vram.clear()
     for line in apps.strip().splitlines():
         pid, mem = [x.strip() for x in line.split(",")]
+        try:
+            _pid_vram[pid] = _pid_vram.get(pid, 0) + float(mem) * MIB
+        except ValueError:
+            pass
         try:
             with open(f"/proc/{pid}/cgroup") as f:
                 m = re.search(r"docker-([0-9a-f]{64})\.scope", f.read())
@@ -275,13 +284,187 @@ def ollama_rows(chat, host):
     return rows
 
 
+def ollama_disk_rows(host):
+    """Rows for the models a stopped Ollama container has on disk (read from its model folder), so they
+    still show and can be STARTed (that starts the container first). [] if the folder can't be read."""
+    try:
+        out = run(["docker", "inspect", "-f", '{{range .Mounts}}{{.Destination}}\t{{.Source}}{{"\\n"}}{{end}}',
+                   host["id"]], timeout=5)
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        return []
+    src = next((s for d, s in (l.split("\t", 1) for l in out.splitlines() if "\t" in l) if d == "/root/.ollama"), None)
+    top = os.path.join(src or "", "models", "manifests")
+    if not src or not os.path.isdir(top):
+        return []
+    main = ollama_base(host) == OLLAMA
+    rows = []
+    for dirpath, _, files in os.walk(top):
+        for tag in files:
+            repo = os.path.relpath(dirpath, top).split(os.sep)   # registry.ollama.ai/library/qwen3 or hf.co/user/repo
+            name = ("/".join(repo[2:]) if repo[:2] == ["registry.ollama.ai", "library"] else "/".join(repo)) + f":{tag}"
+            try:
+                with open(os.path.join(dirpath, tag)) as f:
+                    size = sum(l.get("size", 0) for l in json.load(f).get("layers", []))
+            except (OSError, ValueError, AttributeError):
+                size = 0
+            rows.append({"key": f"ollama:{name}" if main else f"ollama@{host['name']}:{name}",
+                         "kind": "ollama", "model": name, "base": ollama_base(host), "runner_off": host["name"],
+                         "name": name.removesuffix(":latest"), "state": "off", "vram": None, "ram": None, "level": 1,
+                         "sub": f"{disk_size(size)} on disk · {host['name']} is stopped",
+                         "tip": f"Ollama model {name}\nSTART starts {host['name']} first, then loads it"})
+    return sorted(rows, key=lambda r: r["model"])
+
+
+# AI programs that aren't Docker containers, per PC: ~/.config/aimon/apps.json, written by hand. A list of
+#   {"key": "app:parakeet", "name": "parakeet", "group": "voice",
+#    "exe": "/usr/bin/handy", "start": ["/usr/bin/handy", "--start-hidden"],   # a desktop program, or
+#    "service": "chook-finder.service",                                      # a systemd --user service
+#    "worker": "--transcribe-worker",   # a child process with this argument = its model is loaded
+#    "vram_need_gb": 0.8,               # warn when the cards have less free than this and it isn't loaded
+#    "control": false,                  # no START/STOP (stream services: stopping them breaks the stream)
+#    "note": "what the sub line says while it runs"}
+# Titles and use-links come from names.json like every other row.
+APPS = os.path.expanduser("~/.config/aimon/apps.json")
+APP_SKIP_ARGS = ("-f", "--transcribe-file", "--list-models", "--list-devices", "--help", "-h")
+
+
+def read_apps():
+    try:
+        with open(APPS) as f:
+            apps = json.load(f)
+    except (OSError, ValueError):
+        return []
+    return [a for a in apps if isinstance(a, dict) and a.get("key") and (a.get("exe") or a.get("service"))] \
+        if isinstance(apps, list) else []
+
+
+def _procs():
+    """{pid: (ppid, argv, rss bytes, CPU ticks)} for this user's processes."""
+    out, uid, page = {}, os.getuid(), os.sysconf("SC_PAGE_SIZE")
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            if os.stat(f"/proc/{pid}").st_uid != uid:
+                continue
+            with open(f"/proc/{pid}/stat") as f:
+                stat = f.read().rsplit(")", 1)[1].split()
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                argv = [a.decode(errors="replace") for a in f.read().split(b"\0") if a]
+            out[pid] = (stat[1], argv, int(stat[21]) * page, int(stat[11]) + int(stat[12]))
+        except (OSError, IndexError, ValueError):
+            continue
+    return out
+
+
+def _tree(procs, roots):
+    """roots and all their descendants."""
+    pids, todo = set(), list(roots)
+    while todo:
+        p = todo.pop()
+        if p in procs and p not in pids:
+            pids.add(p)
+            todo += [c for c, v in procs.items() if v[0] == p]
+    return pids
+
+
+def _app_pids(app, procs, units):
+    """The pids of a running app (empty if it isn't running)."""
+    if app.get("service"):
+        u = units.get(app["service"], {})
+        if u.get("ActiveState") not in ("active", "activating", "reloading"):
+            return set()
+        try:
+            with open(f"/sys/fs/cgroup{u.get('ControlGroup', '')}/cgroup.procs") as f:
+                return {p.strip() for p in f if p.strip()}
+        except OSError:
+            return _tree(procs, [u.get("MainPID")]) if u.get("MainPID") not in (None, "0") else set()
+    exe = app["exe"]
+    mains = [p for p, (pp, argv, _, _) in procs.items()
+             if argv and argv[0] in (exe, os.path.basename(exe)) and not any(a in APP_SKIP_ARGS for a in argv[1:])
+             and not (app.get("worker") and app["worker"] in argv)
+             and not (pp in procs and procs[pp][1][:1] == argv[:1])]   # not a child of another copy
+    return _tree(procs, mains)
+
+
+def _units(apps):
+    names = [a["service"] for a in apps if a.get("service")]
+    if not names:
+        return {}
+    try:
+        out = run(["systemctl", "--user", "show", "-p", "Id,ActiveState,SubState,MainPID,ControlGroup"] + names, 5)
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        return {}
+    units = {}
+    for block in out.strip().split("\n\n"):
+        u = dict(l.split("=", 1) for l in block.splitlines() if "=" in l)
+        if u.get("Id"):
+            units[u["Id"]] = u
+    return units
+
+
+_app_cpu = {}   # app key -> (time, CPU ticks so far)
+
+
+def app_rows(gpu_free=None):
+    """One row per AI program in apps.json. gpu_free = free bytes on the cards, for the VRAM warning."""
+    apps = read_apps()
+    if not apps:
+        return []
+    procs, units, hz = _procs(), _units(apps), os.sysconf("SC_CLK_TCK")
+    rows = []
+    for a in apps:
+        pids = _app_pids(a, procs, units)
+        on = bool(pids)
+        kind = f"service {a['service']}" if a.get("service") else f"program {a['exe']}"
+        row = {"key": a["key"], "kind": "app", "name": a.get("name") or a["key"].split(":", 1)[-1],
+               "app": a, "app_group": a.get("group"), "control": a.get("control", True) is not False,
+               "state": "on" if on else "off", "vram": None, "ram": None, "level": 0,
+               "sub": "not running", "tip": f"AI program, not a container\n{kind}"}
+        if a.get("service") and units.get(a["service"], {}).get("ActiveState") == "failed":
+            row["sub"] = "failed (see journalctl --user -u " + a["service"] + ")"
+        rows.append(row)
+        if not on:
+            continue
+        row["ram"] = sum(procs[p][2] for p in pids if p in procs)
+        row["vram"] = sum(_pid_vram.get(p, 0) for p in pids) or None
+        ticks, now = sum(procs[p][3] for p in pids if p in procs), time.monotonic()
+        prev = _app_cpu.get(a["key"])
+        _app_cpu[a["key"]] = (now, ticks)
+        cpu = (ticks - prev[1]) / hz / (now - prev[0]) if prev and now - prev[0] >= 0.5 else None
+        sm = max((_pid_sm.get(p, 0) for p in pids), default=0)
+        row["work"] = (f"using the graphics card ({sm:.0f}%)" if sm >= WORK_GPU else
+                       f"using the CPU ({cpu:.1f} cores)" if cpu is not None and cpu >= WORK_CPU else None)
+        sub = a.get("note") or "running"
+        if a.get("worker"):
+            loaded = any(a["worker"] in procs[p][1] for p in pids if p in procs)
+            row["model_loaded"] = loaded
+            need = float(a.get("vram_need_gb") or 0) * GIB
+            sub = ("model loaded" if loaded else
+                   f"⚠ graphics card full ({(gpu_free or 0) / GIB:.1f} GB free): the model can't load"
+                   if need and gpu_free is not None and gpu_free < need else
+                   a.get("note") or "model loads when it's used")
+        row["sub"] = sub
+    return rows
+
+
 def group_of(row):
-    """Which group a row belongs to: chat, image, voice, music, or None for non-AI rows."""
+    """Which group a row belongs to: chat, image, voice, music, docs, camera, or None for non-AI rows."""
+    if row["kind"] == "app":
+        return row.get("app_group")
     if row["kind"] == "ollama":
         return "chat"   # Ollama models are the chat backend (some also understand images)
     if row["kind"] == "comfy":
         return "image"  # ComfyUI's "Image models" row
-    image = (row.get("image") or "").lower()
+    image, name = (row.get("image") or "").lower(), (row.get("name") or "").lower()
+    if any(w in image or w in name for w in ("docling", "anydoc")):
+        return "docs"   # reads documents and pictures of them into text
+    if name == "voice-switch":
+        return "voice"
+    if name.startswith("buildx_") or "buildkit" in image:
+        return None     # Docker's image builder (it's named after what it builds)
+    if any(w in name for w in ("strata", "llama-pd", "webui")):   # Strata's/Jev's links, the chat site redirect
+        return "chat"
     if any(w in image for w in ("comfyui", "a-eye", "flux", "diffusion", "sdxl", "stable-diffusion")):
         return "image"
     if any(w in image for w in ("kokoro", "chatterbox", "whisper", "tts", "speech", "voice", "audio")):
@@ -299,7 +482,7 @@ def read_rows(web):
     `web` maps container names to whether they serve a web page. Running containers not in it yet are
     checked and added; a stopped one that has never been checked gets a link, in case it does."""
     containers = read_containers()
-    _, gpu_per = read_gpu()
+    gpu_tot, gpu_per = read_gpu()
     gpu_work = read_gpu_work()
     for c in containers:
         if c["state"] == "running" and c["port"] and c["name"] not in web:
@@ -321,6 +504,8 @@ def read_rows(web):
         if c["port"] and web.get(c["name"]) is not False:
             rows[-1].update(url=f"http://127.0.0.1:{c['port']}/", web_host=c["name"], web_port=c["port"])
         if not on:
+            if "ollama" in c["image"]:
+                rows += ollama_disk_rows(c)   # its models still show (from disk) while it's stopped
             continue
         # Working right now? Its programs are using the card or the CPU (Strata says so itself, below).
         sm, cpu = gpu_work.get(c["id"], 0), container_cpu(c["id"])
@@ -348,6 +533,7 @@ def read_rows(web):
             rows.append({"key": "comfy", "kind": "comfy", "name": "Image models", "sub": "loaded in VRAM",
                          "state": "on", "vram": vram, "ram": None, "level": 1,
                          "tip": "ComfyUI loads models when a workflow runs.\nUNLOAD frees them; the container keeps running."})
+    rows += app_rows(gpu_tot[1] - gpu_tot[0] if gpu_tot else None)
     labels, names = read_labels(), read_names()
     for r in rows:
         r["label"] = labels.get(r["key"], "")
@@ -360,10 +546,57 @@ def read_rows(web):
     return rows
 
 
+def start_app(app):
+    if app.get("service"):
+        run(["systemctl", "--user", "start", app["service"]], timeout=120)
+        return
+    # Its own transient --user unit, so it outlives whoever pressed START (the hub service, the panel).
+    unit = "aimon-" + re.sub(r"[^A-Za-z0-9_.-]", "-", app["key"].split(":", 1)[-1])
+    subprocess.run(["systemctl", "--user", "reset-failed", unit + ".service"], capture_output=True, timeout=10)
+    run(["systemd-run", "--user", "--collect", "--quiet", "--unit", unit, "--"]
+        + list(app.get("start") or [app["exe"]]), timeout=30)
+    for _ in range(40):   # wait until it shows (a single-instance program may hand over and quit)
+        if _app_pids(app, _procs(), {}):
+            return
+        time.sleep(0.25)
+    raise RuntimeError(f"{app.get('name') or app['exe']} didn't start")
+
+
+def stop_app(app):
+    if app.get("service"):
+        run(["systemctl", "--user", "stop", app["service"]], timeout=120)
+        return
+    pids = _app_pids(app, _procs(), {})
+    for sig in (15, 9):
+        for p in pids:
+            try:
+                os.kill(int(p), sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+        for _ in range(40):
+            if not _app_pids(app, _procs(), {}):
+                return
+            time.sleep(0.25)
+        pids = _app_pids(app, _procs(), {})
+    raise RuntimeError(f"{app.get('name') or app['exe']} didn't stop")
+
+
 def start_row(row):
     if row["kind"] == "docker":
         run(["docker", "start", row["name"]], timeout=120)
+    elif row["kind"] == "app":
+        if not row.get("control", True):
+            raise ValueError(f"{row['name']} is started and stopped by its own program, not from here")
+        start_app(row["app"])
     elif row["kind"] == "ollama":
+        if row.get("runner_off"):   # a model of a stopped Ollama: start Ollama first and wait for it
+            run(["docker", "start", row["runner_off"]], timeout=120)
+            for _ in range(60):
+                try:
+                    http_json(f"{row['base']}/api/tags")
+                    break
+                except (OSError, ValueError):
+                    time.sleep(1)
         # keep_alive -1 keeps it loaded until STOP. Embedding models can't generate, so they load through embed.
         try:
             http_json(f"{row['base']}/api/generate", {"model": row["model"], "keep_alive": -1}, timeout=600)
@@ -374,6 +607,10 @@ def start_row(row):
 def stop_row(row):
     if row["kind"] == "docker":
         run(["docker", "stop", row["name"]], timeout=120)
+    elif row["kind"] == "app":
+        if not row.get("control", True):
+            raise ValueError(f"{row['name']} is started and stopped by its own program, not from here")
+        stop_app(row["app"])
     elif row["kind"] == "ollama":
         http_json(f"{row['base']}/api/generate", {"model": row["model"], "keep_alive": 0}, timeout=60)
     else:

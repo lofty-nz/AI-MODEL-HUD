@@ -183,3 +183,29 @@ def top(docs_dir, n=TOP, here=None):
         add(p, "more")
     return {"items": out, "here": match(data["projects"], here) if here else None,
             "used": sum(1 for x in out if x["why"] == "used")}
+
+
+HOT = 8
+
+
+def hot(docs_dir, n=HOT, data=None):
+    """The Home page's Hot row: the programs used most and the ones used last, taken in turn (most used, most
+    recent, next most used, next most recent…) with no repeats, so a favourite and today's one both get a place.
+    Only programs that have been used; [{"id", "why": "often" | "recent" | "both", "last"}]."""
+    data = data or projects.load(docs_dir)
+    items = {p["id"] for p in data["projects"] if p.get("id") and not p.get("hidden") and openable(p)}
+    usage = {k: v for k, v in _load(docs_dir)["items"].items() if k in items and isinstance(v, dict)}
+    now = time.time()
+    scores = {k: score_now(v, now) for k, v in usage.items()}
+    often = sorted((k for k in usage if scores[k] >= 0.05), key=lambda k: -scores[k])
+    recent = sorted(usage, key=lambda k: -float(usage[k].get("last") or 0))
+    top_often, top_recent = set(often[:n // 2]), set(recent[:n // 2])
+    out, seen = [], set()
+    for i in range(max(len(often), len(recent))):
+        for lst, why in ((often, "often"), (recent, "recent")):
+            if i < len(lst) and lst[i] not in seen and len(out) < n:
+                k = lst[i]
+                seen.add(k)
+                out.append({"id": k, "why": "both" if k in top_often and k in top_recent else why,
+                            "last": usage[k].get("last")})
+    return out

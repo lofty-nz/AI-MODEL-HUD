@@ -95,6 +95,14 @@ LINK_POLL_S = 15
 PEER_TIMEOUT = 1.5
 FAILED_SHOW_S = 30
 PAGE = os.path.join(HERE, "web", "index.html")
+
+
+def page_version():
+    """When the page file last changed: an open tab compares it and offers to reload after an update."""
+    try:
+        return int(os.path.getmtime(PAGE))
+    except OSError:
+        return 0
 LOGIN_PAGE = os.path.join(HERE, "web", "login.html")
 QUICK_JS = os.path.join(HERE, "web", "quick.js")             # the quick button any page can load (no login)
 QUICK_PAGE = os.path.join(HERE, "web", "quick.html")         # its pop-up, shown in a frame on those pages
@@ -374,7 +382,7 @@ class Local:
         """Starts, stops or restarts the row `key`, or with action unload_all every loaded model."""
         rows = self.snapshot()["rows"]
         if action == "unload_all":
-            loaded = [r for r in rows if r["kind"] != "docker" and r["state"] == "on"]
+            loaded = [r for r in rows if r["kind"] in ("ollama", "comfy") and r["state"] == "on"]
             for r in loaded:
                 self._background(r["key"], "stopping", lambda r=r: core.stop_row(r))
             return f"Unloading {len(loaded)} model(s)"
@@ -383,6 +391,8 @@ class Local:
             raise ValueError(f"No such row: {key}")
         if row.get("busy"):
             raise ValueError(f"{row['name']} is busy")
+        if row["kind"] == "app" and not row.get("control", True):
+            raise ValueError(f"{row.get('title') or row['name']} is started and stopped by its own program, not here")
         if action == "start" and CARD and CARD.is_user(key):
             # Big models share the card: the card keeper makes room first (and won't while it's busy)
             res = CARD.claim(key, "AI Hub START")
@@ -1153,7 +1163,8 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def send_file(self, path, ctype=None, frame_ancestors=None):
+    def send_file(self, path, ctype=None, frame_ancestors=None, download=None):
+        """download: a file name, to save it rather than show it in the browser."""
         try:
             with open(path, "rb") as f:
                 body = f.read()
@@ -1167,6 +1178,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-cache")
+        if download:
+            plain = re.sub(r'[^\x20-\x7e]|["\\]', "_", download)
+            self.send_header("Content-Disposition", f"attachment; filename=\"{plain}\"; "
+                             f"filename*=UTF-8''{urllib.parse.quote(download)}")
+            self.send_header("X-Content-Type-Options", "nosniff")
         if ctype.startswith("text/html"):
             if frame_ancestors:   # the quick button's pop-up: only our own pages may show it in a frame
                 self.send_header("Content-Security-Policy", frame_ancestors)
@@ -1307,15 +1323,18 @@ class Handler(BaseHTTPRequestHandler):
         try:
             timeout = 320 if self.path.startswith("/api/dictate") else 60
             with urllib.request.urlopen(req, timeout=timeout) as r:
-                status, ctype, body = r.status, r.headers.get("Content-Type"), r.read()
+                status, ctype, body, r_headers = r.status, r.headers.get("Content-Type"), r.read(), r.headers
         except urllib.error.HTTPError as e:
-            status, ctype, body = e.code, e.headers.get("Content-Type"), e.read()
+            status, ctype, body, r_headers = e.code, e.headers.get("Content-Type"), e.read(), e.headers
         except OSError as e:
             self.send_json({"ok": False, "error": f"The server's AI Hub isn't answering ({getattr(e, 'reason', e)})"}, 502)
             return
         self.send_response(status)
         self.send_header("Content-Type", ctype or "application/octet-stream")
         self.send_header("Cache-Control", "no-store")
+        for h in ("Content-Disposition", "X-Content-Type-Options"):   # a Telegram photo's ⬇ Download
+            if r_headers.get(h):
+                self.send_header(h, r_headers[h])
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -1415,7 +1434,7 @@ class Handler(BaseHTTPRequestHandler):
             links = [dict(link, up=LOCAL.links.get(link["url"])) for link in CFG["links"]]
             self.send_json({"self": CFG["name"], "machines": [local_state()] + peers, "links": links,
                             "label_ideas": core.LABEL_IDEAS, "https_url": CFG["https_url"],
-                            "docs_url": None if CFG["docs_dir"] else CFG["docs_url"]})
+                            "docs_url": None if CFG["docs_dir"] else CFG["docs_url"], "page": page_version()})
         elif path == "/api/local/doors":
             self.send_json(DOORS.list())
         elif path == "/api/doors":   # every PC's doors: this one and its peers
@@ -1436,6 +1455,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(TG.status())
             else:
                 self.send_json({"enabled": False, "remote": CFG["telegram_url"] or CFG["docs_url"]})
+        elif path.startswith("/api/telegram/file/") and TG.enabled:   # a photo or file you sent the bot
+            try:
+                fpath, ctype, label, inline = TG.file_path(path[len("/api/telegram/file/"):])
+            except ValueError as e:
+                self.send_json({"error": str(e)}, 404)
+                return
+            want = "?download" in self.path or "&download" in self.path
+            self.send_file(fpath, ctype, download=label if (want or not inline) else None)
         elif path == "/api/docs":
             if not CFG["docs_dir"]:
                 self.send_json({"docs": [], "groups": [], "remote": CFG["docs_url"]})
@@ -1446,7 +1473,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"projects": [], "groups": [], "remote": CFG["docs_url"]})
             else:
                 try:
-                    self.send_json({**projects.load(CFG["docs_dir"]), "status": PJCHECK.snapshot() if PJCHECK else {}})
+                    data = projects.load(CFG["docs_dir"])
+                    self.send_json({**data, "status": PJCHECK.snapshot() if PJCHECK else {},
+                                    "hot": quick.hot(CFG["docs_dir"], data=data)})   # Home's Hot row
                 except ValueError as e:
                     self.send_json({"error": str(e)}, 500)
         elif path == "/api/quick":   # the quick button's list: the 10 most used, and which one the page is
@@ -1557,9 +1586,10 @@ class Handler(BaseHTTPRequestHandler):
                 peer = next((p for p in CFG["peers"] if p["name"] == machine), None)
                 if not peer:
                     raise ValueError(f"Unknown PC: {machine}")
-                body = {k: req.get(k) for k in ("run", "folder", "app") if req.get(k)}
-                try:
-                    self.send_json(fetch_json(peer["url"].rstrip("/") + "/api/local/launch", body, timeout=10))
+                body = {k: req.get(k) for k in ("run", "folder", "app", "do") if req.get(k)}
+                try:   # a run.sh start waits until the program answers (up to a couple of minutes)
+                    self.send_json(fetch_json(peer["url"].rstrip("/") + "/api/local/launch", body,
+                                              timeout=180 if body.get("run") else 10))
                 except urllib.error.HTTPError as e:
                     self.send_json(json.loads(e.read() or b"{}") or {"error": str(e)}, e.code)
                 except OSError as e:

@@ -53,11 +53,16 @@ DEFAULTS = {"refresh_s": 2.0, "scale": 1.0, "on_top": True, "x": None, "y": None
             "web": {},              # container name -> whether its port serves a web page, learned as they run
             "hub_url": "http://192.168.50.235:8090/",   # the AI Hub web page (WEB button)
             "mini": False, "hud_scale": 1.0, "hud_x": None, "hud_y": None,   # mini HUD strip and where it sits
-            "view": None}           # None = this PC; else the name of another PC's AI Hub (peers in the hub config)
+            "view": None,           # None = this PC; else the name of another PC's AI Hub (peers in the hub config)
+            # RAM alarm, in GB left (as in the System Monitor badge): amber below warn, red below red.
+            # Red for RAM_HOLD_S pulses the border red and sends a desktop notification. It only warns.
+            "ram_warn_gb": 5.7, "ram_red_gb": 1.7, "ram_notify": True}
 MIN_SCALE, MAX_SCALE = 0.7, 2.0
 AUTOSTART = os.path.expanduser("~/.config/autostart/aimon-gui.desktop")
 FAILED_SHOW_S = 30       # how long a failed start or stop stays on its row
 OPEN_WAIT_S = 180        # how long a just-started container gets to put its web page up
+RAM_HOLD_S = 3           # RAM red this long raises the alarm
+RAM_NOTIFY_EVERY_S = 120 # at most one RAM notification this often
 STARTUP_WAIT_S = 300     # how long the startup load waits for Docker and Ollama after login
 
 # Panel layout at scale 1, in pixels.
@@ -89,8 +94,9 @@ WORKING = (0.95, 0.55, 0.13)   # the BUSY pill
 REMOTE = (0.52, 0.62, 1.0)     # title and border while showing another PC
 
 # Row groups, by what the model is for. Each group is collapsible in the panel.
-GROUP_ORDER = ["chat", "image", "voice", "music", "other"]
-GROUP_NAMES = {"chat": "Chat", "image": "Image", "voice": "Voice", "music": "Music", "other": "Other"}
+GROUP_ORDER = ["chat", "image", "voice", "music", "docs", "camera", "other"]
+GROUP_NAMES = {"chat": "Chat", "image": "Image", "voice": "Voice", "music": "Music", "docs": "Documents",
+               "camera": "Bird cameras", "other": "Other (not AI)"}
 GROUP_H = 30                   # group header height at scale 1
 
 
@@ -124,6 +130,10 @@ class Monitor:
         self.error = None
         self.memory = {}    # "vram" / "ram" -> (used, total) bytes, "gpus" -> [{name, temp, util}], "cpu" -> {pct, temp}
         self.pending = {}   # row key -> what's happening ("starting", a card keeper message...) or ("failed", message, time)
+        self.ram_red_since = None   # when this PC's RAM went red
+        self.ram_alert = None       # {"used", "total", "swap_full"} while the RAM alarm is on
+        self.ram_notified = -RAM_NOTIFY_EVERY_S
+        self.on_alarm = None        # called (on the GTK thread) when the alarm starts
         self.wake = threading.Event()
         self.hub = self._hub()
         self.me, self.peers, self.key = self._peers()
@@ -368,10 +378,38 @@ class Monitor:
             memory["cpu"] = {"pct": st["cpu"].get("pct"), "temp": st["cpu"].get("temp")}
         return st.get("rows") or [], st.get("error"), memory
 
+    def check_ram(self):
+        """Watches this PC's own RAM, whichever PC the panel shows. Red for RAM_HOLD_S raises the alarm:
+        a desktop notification, and the panel's border pulses red until RAM is out of the red."""
+        try:
+            used, total = read_ram()
+        except (OSError, KeyError, ValueError):
+            return
+        now = time.monotonic()
+        if ram_level(used, total, self.settings) == "red":
+            self.ram_red_since = self.ram_red_since or now
+        else:
+            self.ram_red_since = None
+        alert = None
+        if self.ram_red_since and now - self.ram_red_since >= RAM_HOLD_S:
+            alert = {"used": used, "total": total, "swap_full": swap_full()}
+            if self.ram_alert is None:   # just started
+                if self.settings["ram_notify"] and now - self.ram_notified >= RAM_NOTIFY_EVERY_S:
+                    self.ram_notified = now
+                    left = (total - used) / GIB
+                    notify(f"RAM LOW: {used / GIB:.1f} of {total / GIB:.1f} GB used",
+                           f"Only {left:.1f} GB left{' and swap is full' if alert['swap_full'] else ''}. "
+                           "Close some programs or stop a model before Linux starts closing them for you.")
+                if self.on_alarm:
+                    GLib.idle_add(self.on_alarm)
+        with self.lock:
+            self.ram_alert = alert
+
     def _run(self):
         web = self.settings["web"]
         prev_cpu = sysmon.read_cpu_times() if sysmon else None
         while True:
+            self.check_ram()
             if self.view:
                 view = self.view
                 rows, error, memory = self._read_remote()
@@ -413,9 +451,12 @@ class Monitor:
         """Rows with any start, stop or failure in progress laid over them."""
         with self.lock:
             rows, error, memory = [dict(r) for r in self.rows], self.error, dict(self.memory)
+            memory["alert"] = self.ram_alert
+        if "ram" in memory:
+            memory["ram_level"] = ram_level(*memory["ram"], self.settings)
         now = time.monotonic()
         for r in rows:
-            p = self.pending.get(self.pk(r["key"])) or (self.pending.get(self.pk("*")) if r["kind"] != "docker" else None)
+            p = self.pending.get(self.pk(r["key"])) or (self.pending.get(self.pk("*")) if r["kind"] in ("ollama", "comfy") else None)
             if isinstance(p, str):
                 r["state"], r["busy"] = "busy", True
                 r["sub"] = p if p.endswith("…") else f"{p[:1].upper()}{p[1:]}…"
@@ -452,6 +493,14 @@ def row_link(row):
 
 def level_colour(frac):
     return RED if frac >= 0.9 else AMBER if frac >= 0.7 else GREEN
+
+
+def mem_colour(memory, key):
+    """VRAM by how full it is; RAM by the GB-left alarm settings."""
+    used, total = memory[key]
+    if key == "ram" and memory.get("ram_level"):
+        return {"red": RED, "amber": AMBER}.get(memory["ram_level"], GREEN)
+    return level_colour(used / total)
 
 
 def temp_colour(temp, warm, hot):
@@ -498,8 +547,10 @@ def stat_lines(memory):
         if key not in memory:
             return None
         used, total = memory[key]
-        return {"name": key.upper(), "temp": "", "temp_colour": MUTED, "value": f"{used / GIB:.1f} / {total / GIB:.0f} GB",
-                "frac": used / total, "colour": level_colour(used / total)}
+        colour = mem_colour(memory, key)
+        return {"name": "RAM LOW" if key == "ram" and colour == RED else key.upper(), "temp": "",
+                "temp_colour": MUTED, "value": f"{used / GIB:.1f} / {total / GIB:.0f} GB",
+                "frac": used / total, "colour": colour, "name_colour": RED if colour == RED else MUTED}
 
     gpus, cpu = memory.get("gpus") or [], memory.get("cpu")
     left = [load("GPU" if len(gpus) == 1 else f"GPU {g['name'].split()[-1]}", g["temp"], g["util"], "busy", 75, 85)
@@ -533,7 +584,7 @@ def fmt_mem(vram, ram):
 def draw_stat(cr, x, y, w, h, stat):
     """A reading: name and temperature on the left, value on the right, a bar under them at y."""
     ty = y - h * 1.9
-    nx = x + draw_text(cr, stat["name"], x, ty, h * 2.2, MUTED, bold=True, centred=False)
+    nx = x + draw_text(cr, stat["name"], x, ty, h * 2.2, stat.get("name_colour", MUTED), bold=True, centred=False)
     if stat["temp"]:
         draw_text(cr, stat["temp"], nx + h * 1.2, ty, h * 2.3, stat["temp_colour"], bold=True, centred=False)
     draw_text(cr, stat["value"], x + w, ty, h * 2.2, TEXT, right=True)
@@ -579,6 +630,38 @@ def blink():
     return int(time.time() * 2) % 2 == 0
 
 
+def ram_level(used, total, s):
+    """"red", "amber" or "ok" for RAM, from the GB-left settings."""
+    left = (total - used) / GIB
+    return "red" if left <= s["ram_red_gb"] else "amber" if left <= s["ram_warn_gb"] else "ok"
+
+
+def swap_full():
+    """True when this PC's swap is (nearly) all used, so memory has nowhere left to go."""
+    info = {}
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                k, v = line.split(":")
+                info[k] = int(v.split()[0])
+    except (OSError, ValueError):
+        return False
+    return bool(info.get("SwapTotal")) and info.get("SwapFree", 0) < info["SwapTotal"] * 0.05
+
+
+def notify(summary, body):
+    """Critical desktop notification through the freedesktop notification service."""
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+        bus.call_sync("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                      "org.freedesktop.Notifications", "Notify",
+                      GLib.Variant("(susssasa{sv}i)", ("AI Model Monitor", 0, "applications-science", summary, body,
+                                                       [], {"urgency": GLib.Variant("y", 2)}, -1)),
+                      None, Gio.DBusCallFlags.NONE, 3000, None)
+    except GLib.Error:
+        pass
+
+
 def draw_mini(cr, k, rows, memory, pressed, remote_name=None):
     """The mini HUD: what's running or loaded (BUSY ones in orange), then VRAM, RAM, the cards and the CPU.
     Returns its width and click targets. Drawing on SCRATCH just measures it."""
@@ -589,6 +672,11 @@ def draw_mini(cr, k, rows, memory, pressed, remote_name=None):
     draw_expand_button(cr, x, cy - bs / 2, bs, pressed == "mini")
     targets = [(x, cy - bs / 2, bs, bs, "mini")]
     x += bs + 10 * k
+    alert = memory.get("alert")
+    if alert:   # this PC's RAM, even while the strip shows the other PC
+        x += draw_text(cr, f"RAM LOW {alert['used'] / GIB:.1f}/{alert['total'] / GIB:.0f}"
+                       + (" · SWAP FULL" if alert["swap_full"] else ""), x, cy, 12 * k,
+                       RED if blink() else TEXT, bold=True, centred=False) + 12 * k
     if remote_name:
         x += draw_text(cr, remote_name.upper(), x, cy, 11 * k, REMOTE, bold=True, centred=False) + 10 * k
     running = [r for r in rows if status_of(r)[0] in ("BUSY", "LOADED", "LOADING", "WAIT")
@@ -614,7 +702,7 @@ def draw_mini(cr, k, rows, memory, pressed, remote_name=None):
         if key in memory:
             used, total = memory[key]
             x += draw_text(cr, key.upper(), x, cy, 10 * k, MUTED, bold=True, centred=False) + 4 * k
-            x += draw_text(cr, f"{used / GIB:.1f}/{total / GIB:.0f}", x, cy, 12 * k, level_colour(used / total),
+            x += draw_text(cr, f"{used / GIB:.1f}/{total / GIB:.0f}", x, cy, 12 * k, mem_colour(memory, key),
                            bold=True, centred=False) + 11 * k
     gpus = memory.get("gpus") or []
     for g in gpus:
@@ -650,6 +738,8 @@ def button_label(row):
         return "…"
     if row["kind"] == "comfy":
         return "UNLOAD"
+    if row["kind"] == "app" and not row.get("control", True):
+        return None   # a stream service: started and stopped by its own program, not here
     return "START" if row["state"] == "off" else "STOP"
 
 
@@ -710,8 +800,9 @@ def draw_panel(cr, w, h, scale, rows, error, memory, pressed, pc=None, collapsed
     rounded_rect(cr, 1, 1, w - 2, h - 2, 16 * k)
     cr.set_source_rgb(*BG)
     cr.fill_preserve()
-    cr.set_line_width(3 if pc["remote"] else 2)
-    cr.set_source_rgb(*(REMOTE if pc["remote"] else TRACK))
+    alarm = memory.get("alert") and blink()
+    cr.set_line_width(4 if alarm else 3 if pc["remote"] else 2)
+    cr.set_source_rgb(*(RED if alarm else REMOTE if pc["remote"] else TRACK))
     cr.stroke()
 
     tw = draw_text(cr, pc["name"].upper(), PAD * k, 18 * k, 15 * k, REMOTE if pc["remote"] else TEXT, bold=True,
@@ -790,8 +881,9 @@ def draw_panel(cr, w, h, scale, rows, error, memory, pressed, pc=None, collapsed
             colour = BUSY_BTN if row.get("busy") else START_BTN if label == "START" else STOP_BTN
             if pressed == ("toggle", row["key"]):
                 colour = tuple(c * 0.8 for c in colour)
-            draw_pill(cr, bx, py, BTN_W * k, PILL_H * k, label, colour)
-            targets.append((bx, py, BTN_W * k, PILL_H * k, ("toggle", row["key"])))
+            if label:
+                draw_pill(cr, bx, py, BTN_W * k, PILL_H * k, label, colour)
+                targets.append((bx, py, BTN_W * k, PILL_H * k, ("toggle", row["key"])))
             if filled:
                 draw_pill(cr, sx, py, STATUS_W * k, PILL_H * k, word, scolour, BG)
             else:
@@ -867,9 +959,14 @@ A name in <span foreground="#73b3fa">blue with ↗</span> opens the web page whe
 <b>START and STOP</b>
 • <b>START</b> starts a container or loads an Ollama model. On the main PC, the big models share one graphics card (Strata, Jev, FLUX, ACE-Step, Qwen3.5…), so START asks the AI Hub's <b>card keeper</b>: it stops whatever idle model is on the card first, then starts this one. If the card is busy (a chat being answered, a picture being drawn, a game), it says "Not now" and stops nothing.
 • <b>STOP</b> stops a container or unloads a model. ComfyUI's <b>Image models</b> row has <b>UNLOAD</b>, which frees its models and leaves ComfyUI running.
+• Programs that aren't containers (Parakeet speech to text, the bird-camera spotters) come from ~/.config/aimon/apps.json. Parakeet's START/STOP opens and closes the Handy app; the bird-camera ones have no button because stopping them breaks the stream.
 
 <b>The readings at the top</b>
 Each graphics card's temperature and how busy it is, the CPU's temperature and load, then the whole machine's VRAM and RAM. Temperatures are green, then amber when warm (card 75°C, CPU 80°C) and red when hot (card 85°C, CPU 90°C).
+
+<b>RAM alarm</b>
+RAM goes by how much is left (set in OPTIONS, the same way as the System Monitor badge): amber with less than 5.7 GB left (about 57 GB used on the main PC), red with less than 1.7 GB left (about 61 GB used).
+When this PC's RAM stays red for 3 seconds, the border pulses red, the panel comes to the front, <b>RAM LOW</b> shows (also on the mini HUD, even while it shows the other PC) and you get one desktop notification (at most one every 2 minutes). It only warns: nothing is closed for you. Close programs or STOP a model until it calms down.
 
 <b>What each one is for</b>
 Click the <b>✎</b> next to a name to change its grey tag (empty removes it). The AI Hub page shows the same tags. The plain-English names and the web pages come from <tt>~/.config/aimon/names.json</tt>.
@@ -902,7 +999,9 @@ class SettingsDialog(Gtk.Dialog):
         grid = Gtk.Grid(row_spacing=8, column_spacing=12, margin=16)
         tabs.append_page(grid, Gtk.Label(label="Settings"))
         fields = [("refresh_s", "Update every (seconds)", 1, 30, 0.5, 1),
-                  ("scale", "Panel size", MIN_SCALE, MAX_SCALE, 0.1, 1)]
+                  ("scale", "Panel size", MIN_SCALE, MAX_SCALE, 0.1, 1),
+                  ("ram_warn_gb", "RAM: amber when less than this left (GB)", 0.5, 512, 0.5, 1),
+                  ("ram_red_gb", "RAM: red alarm when less than this left (GB)", 0.5, 512, 0.5, 1)]
         self.spins = {}
         for i, (key, label, lo, hi, step, digits) in enumerate(fields):
             grid.attach(Gtk.Label(label=label, xalign=0), 0, i, 1, 1)
@@ -914,8 +1013,11 @@ class SettingsDialog(Gtk.Dialog):
         self.on_top = Gtk.CheckButton(label="Keep above other windows")
         self.on_top.set_active(settings["on_top"])
         grid.attach(self.on_top, 0, len(fields), 2, 1)
+        self.ram_notify = Gtk.CheckButton(label="Desktop notification when the RAM alarm goes off")
+        self.ram_notify.set_active(settings["ram_notify"])
+        grid.attach(self.ram_notify, 0, len(fields) + 1, 2, 1)
 
-        row = len(fields) + 1
+        row = len(fields) + 2
         heading = Gtk.Label(xalign=0, margin_top=8)
         heading.set_markup("<b>Startup</b>")
         grid.attach(heading, 0, row, 2, 1)
@@ -945,6 +1047,7 @@ class SettingsDialog(Gtk.Dialog):
     def values(self):
         v = {k: s.get_value() for k, s in self.spins.items()}
         v["on_top"] = self.on_top.get_active()
+        v["ram_notify"] = self.ram_notify.get_active()
         v["startup_load"] = self.startup.get_active_id() or None
         return v
 
@@ -962,6 +1065,7 @@ class App(Gtk.Window):
         self.cursor = None
         self.collapsed = set()   # group names collapsed down to their header
         self.monitor = Monitor(load_settings(), self.on_update)
+        self.monitor.on_alarm = self.on_alarm
         s = self.monitor.settings
 
         self.set_icon_name("applications-science")
@@ -1009,6 +1113,12 @@ class App(Gtk.Window):
         self.queue_draw()
         return False
 
+    def on_alarm(self):
+        """RAM went red: bring the panel to the front so the alarm is seen."""
+        self.present()
+        self.on_update()
+        return False
+
     def update_shape(self):
         """Clips the window, and the area that takes clicks, to the rounded panel."""
         w, h = self.size
@@ -1033,8 +1143,9 @@ class App(Gtk.Window):
             rounded_rect(cr, 1, 1, w - 2, h - 2, h / 2 - 1)
             cr.set_source_rgba(*BG, HUD_ALPHA)
             cr.fill_preserve()
-            cr.set_line_width(1.5)
-            cr.set_source_rgba(*TRACK, 0.8)
+            alarm = memory.get("alert") and blink()
+            cr.set_line_width(3 if alarm else 1.5)
+            cr.set_source_rgba(*(RED if alarm else TRACK), 1 if alarm else 0.8)
             cr.stroke()
             self.targets = draw_mini(cr, self.monitor.settings["hud_scale"], rows, memory, self.pressed,
                                      self.monitor.view)[1]
@@ -1195,7 +1306,7 @@ class App(Gtk.Window):
                 menu.append(item)
         if menu.get_children():
             menu.append(Gtk.SeparatorMenuItem())
-        loaded = [r for r in rows if r["kind"] != "docker" and r["state"] == "on"]
+        loaded = [r for r in rows if r["kind"] in ("ollama", "comfy") and r["state"] == "on"]
         item = Gtk.MenuItem(label="Unload all models" if loaded else "No models loaded")
         item.set_sensitive(bool(loaded))
         item.connect("activate", lambda _: self.monitor.unload_all(loaded))

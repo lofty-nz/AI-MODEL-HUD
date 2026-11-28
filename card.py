@@ -62,6 +62,81 @@ DEFAULTS = {
 }
 FAILED_SHOW_S = 30   # a failed claim is reported to the next ask for the same thing, for this long
 
+# Startup gate (Andrew 28 Nov 2026): after the PC starts, nothing is loaded onto the card until start-up has
+# finished AND the PC has then been quiet for a full minute. Strata grabbing ~15 GB at boot left the screens
+# no card memory ("Failed to get memory pages", a monitor with no picture). Strata no longer starts at boot
+# (docker restart policy "no"); it only starts when an AI Hub asks, through claim() below.
+SETTLE_S = 60          # quiet seconds needed after start-up has finished
+SETTLE_CPU_BUSY = 25   # % CPU (whole PC, averaged over 5 s) above which the PC isn't quiet yet
+
+
+class StartupGate:
+    """Says whether start-up has settled: systemd says booting is over, then 60 s in a row with the CPU
+    under 25 % busy. Watches every 5 s in the background until that first happens, then stays open
+    until the next boot (the keeper starts fresh with the hub)."""
+
+    def __init__(self, settle_s=SETTLE_S, cpu_busy=SETTLE_CPU_BUSY):
+        self.settle_s, self.cpu_busy = settle_s, cpu_busy
+        self.open = False
+        self.quiet_since = None
+        self.why = "the PC has just started"
+        if self._uptime() > 15 * 60:   # hub restarted long after boot: nothing to wait for
+            self.open = True
+        else:
+            threading.Thread(target=self._watch, daemon=True).start()
+
+    @staticmethod
+    def _uptime():
+        try:
+            return float(open("/proc/uptime").read().split()[0])
+        except (OSError, ValueError):
+            return 0.0
+
+    @staticmethod
+    def _cpu():
+        f = open("/proc/stat").readline().split()[1:]
+        v = [int(x) for x in f]
+        idle = v[3] + (v[4] if len(v) > 4 else 0)
+        return sum(v), idle
+
+    @staticmethod
+    def _booted():
+        try:
+            out = core.run(["systemctl", "is-system-running"], timeout=10)
+        except Exception as e:   # noqa: BLE001 - systemctl exits non-zero for "degraded"
+            out = getattr(e, "output", "") or str(e)
+        return not any(w in str(out) for w in ("initializing", "starting"))
+
+    def _watch(self):
+        try:
+            last = self._cpu()
+        except OSError:
+            last = None
+        while not self.open:
+            time.sleep(5)
+            try:
+                now = self._cpu()
+                busy = 100.0 * (1 - (now[1] - last[1]) / max(1, now[0] - last[0])) if last else 100.0
+                last = now
+            except OSError:
+                busy = 0.0
+            if not self._booted():
+                self.quiet_since, self.why = None, "the PC is still starting up"
+            elif busy > self.cpu_busy:
+                self.quiet_since, self.why = None, f"the PC is still busy after start-up (CPU {busy:.0f}%)"
+            else:
+                self.quiet_since = self.quiet_since or time.monotonic()
+                left = self.settle_s - (time.monotonic() - self.quiet_since)
+                if left <= 0:
+                    self.open = True
+                    print("card: start-up has settled - the card may be used now", flush=True)
+                else:
+                    self.why = f"the PC has just started - waiting {left:.0f} s more for it to settle"
+
+    def blocked(self):
+        """None when loading onto the card is allowed, else a plain-words reason (a "busy" answer)."""
+        return None if self.open else self.why
+
 
 def is_user(key, cfg=None):
     """Whether row `key` needs most of the card (so it goes through the keeper). cfg = the hub's "card" config."""
@@ -80,6 +155,7 @@ class Keeper:
         self.handed = {}      # key -> (time it was last handed out as ready, who)
         self.util = collections.deque(maxlen=3)   # card % from the last 3 polls (2 s apart)
         self.log = collections.deque(maxlen=30)
+        self.gate = StartupGate(self.cfg.get("settle_s", SETTLE_S), self.cfg.get("settle_cpu_busy", SETTLE_CPU_BUSY))
         threading.Thread(target=self._sample, daemon=True).start()
 
     # ---- what's on the card ---------------------------------------------------------------------
@@ -253,6 +329,10 @@ class Keeper:
             if last and last["want"] == want and last["state"] == "failed" and time.time() - last["at"] < FAILED_SHOW_S:
                 self.last = None   # the next ask tries again
                 return {"state": "failed", "msg": last["msg"]}
+            if row["state"] not in ("on", "busy"):
+                wait = self.gate.blocked()   # nothing new goes onto the card until start-up has settled
+                if wait:
+                    return self._say("busy", wait, want, who)
             holders = self.holders(rows, but=want)
             block, close = self._outside_block(evict)
             if block:
@@ -293,7 +373,7 @@ class Keeper:
         rows = self._rows()
         holders = self.holders(rows)
         return {"holders": [{"key": k, "name": self.name(k, rows)} for k in holders],
-                "busy": self.busy(rows, holders), "outside": self.outside(), "job": self.job, "last": self.last,
+                "busy": self.busy(rows, holders) or self.gate.blocked(), "outside": self.outside(), "job": self.job, "last": self.last,
                 "util": list(self.util), "log": list(self.log)}
 
     def _say(self, state, msg, want, who, **extra):

@@ -371,6 +371,29 @@ def _start(argv, cwd, pc_name):
         raise ValueError(f"It stopped straight away ({tail[-1] if tail else f'exit code {code}'})")
 
 
+def _script(item, name, pc, do):
+    """Runs a program's run.sh start|stop and returns what it said (it waits until the program answers)."""
+    script = os.path.expanduser(item["script"])
+    if not os.path.isfile(script):
+        raise ValueError(f"{name}'s script is missing on {pc}: {item['script']}")
+    if do == "start" and item.get("gui") and not _logged_in():
+        raise ValueError(f"Nobody is logged in on {pc}'s screen, so {name} has nowhere to open. Log in there first.")
+    os.makedirs(os.path.dirname(LOG), exist_ok=True)
+    try:
+        r = subprocess.run([script, do], cwd=os.path.dirname(script), env=_session_env(), stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=170)
+    except subprocess.TimeoutExpired:
+        raise ValueError(f"{name} is taking a long time to {do} on {pc}; check again in a minute")
+    out = (r.stdout + r.stderr).strip()
+    with open(LOG, "a") as log:
+        log.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} {script} {do} -> {r.returncode}\n{out}\n")
+    _RUNNING["at"] = -1e9   # ask again on the next reading
+    last = out.splitlines()[-1] if out else f"{name}: {do} done"
+    if r.returncode:
+        raise ValueError(" ".join(out.splitlines()[-4:]) or f"{name} didn't {do} (exit code {r.returncode})")
+    return f"{last} (on the {pc})"
+
+
 def launch(cfg, req):
     """{"run": key} starts a program from this PC's "launchers"; {"folder": path, "app": "code"|"files"} opens a
     project folder in VS Code or the file manager. Returns the message for the page."""
@@ -381,6 +404,10 @@ def launch(cfg, req):
         if not isinstance(item, dict):
             raise ValueError(f"{pc} has no program called {key}")
         name = item.get("name") or key
+        if item.get("script"):   # a run.sh made by ~/Sandbox/app-launchers/make.py: start / stop / status
+            return _script(item, name, pc, "stop" if req.get("do") == "stop" else "start")
+        if req.get("do") == "stop":
+            raise ValueError(f"{name} can't be stopped from here on {pc}")
         if item.get("running"):
             found = subprocess.run(["pgrep", "-f", item["running"]], capture_output=True).returncode == 0
             if found:
@@ -422,8 +449,19 @@ def running_launchers(cfg):
         if time.monotonic() - _RUNNING["at"] < 10:
             return _RUNNING["keys"]
         keys = []
-        for key, item in (cfg.get("launchers") or {}).items():
-            if isinstance(item, dict) and item.get("running"):
+        items = [(k, v) for k, v in (cfg.get("launchers") or {}).items() if isinstance(v, dict)]
+        scripted = [(k, os.path.expanduser(v["script"])) for k, v in items if v.get("script")]
+
+        def up(ks):
+            try:
+                return subprocess.run([ks[1], "status"], capture_output=True, timeout=5).returncode == 0
+            except (OSError, subprocess.TimeoutExpired):
+                return False
+        if scripted:
+            with ThreadPoolExecutor(8) as ex:
+                keys += [k for (k, _), ok in zip(scripted, ex.map(up, scripted)) if ok]
+        for key, item in items:
+            if not item.get("script") and item.get("running"):
                 try:
                     if subprocess.run(["pgrep", "-f", item["running"]], capture_output=True, timeout=2).returncode == 0:
                         keys.append(key)
@@ -439,4 +477,7 @@ def local_info(cfg, files_server):
     return {"files_url": url if files_server else None,
             "serve": sorted(FilesHandler.serve) if files_server else [],
             "launchers": {k: (v.get("name") or k) for k, v in (cfg.get("launchers") or {}).items() if isinstance(v, dict)},
-            "running": running_launchers(cfg)}
+            "running": running_launchers(cfg),
+            # run.sh launchers: Start AND Stop on the Home page (gui = opens a window on that PC's screen)
+            "scripted": {k: {"gui": bool(v.get("gui")), "live": bool(v.get("live"))}
+                         for k, v in (cfg.get("launchers") or {}).items() if isinstance(v, dict) and v.get("script")}}
