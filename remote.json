@@ -1,0 +1,29 @@
+{
+ "about": "Remote access to apps (remote-access-to-apps/01). Each app here gets its own private Tailscale https port on the PC it runs on (golive-remote.sh makes them with tailscale serve; tailnet only, never Funnel). The hub gives a tile its remote link from here; on the PC itself the tile keeps its local link. https is never the app's own port (that stole the app's port after a reboot once). never_remote: kept on this PC only, because of private money data; the hub never gives them a remote link and the serve script refuses them. doors: apps with their own password door, used instead of a new open address.",
+ "pcs": {
+  "Main PC": "andrew-aspire-x3900.tail07cae5.ts.net",
+  "Server": "server.tail07cae5.ts.net"
+ },
+ "never_remote": [
+  {"id": "money-trail", "port": 8805, "why": "Money Trail: bank and money data"},
+  {"id": "discrepancy-finder", "port": 8825, "why": "Discrepancy Finder: real money data"},
+  {"id": "statement-teacher", "port": 8807, "why": "Statement teacher: bank statements"},
+  {"id": "aliexpress-reader", "port": 8835, "why": "AliExpress Reader: orders and what was paid"},
+  {"id": "sharesies-sync", "why": "Sharesies: shares and money"}
+ ],
+ "doors": {
+  "coding-console": "https://cc.testtagrepair.co.nz/"
+ },
+ "apps": [
+  {"id": "marketplace-fork", "pc": "Main PC", "port": 4100, "https": 14100},
+  {"id": "acestep", "pc": "Main PC", "port": 7860, "https": 17860},
+  {"id": "budget3d", "pc": "Main PC", "port": 7861, "https": 17861},
+  {"id": "invidious", "pc": "Main PC", "port": 3001, "https": 13001},
+  {"id": "spooky2", "pc": "Main PC", "port": 8420, "https": 18420},
+  {"id": "module-atlas", "pc": "Main PC", "port": 8763, "https": 18763},
+  {"id": "sushi-rain", "pc": "Main PC", "port": 8777, "https": 18777},
+  {"id": "code-lens", "pc": "Main PC", "port": 8780, "https": 18780},
+  {"id": "artex", "pc": "Main PC", "port": 8787, "https": 18787},
+  {"id": "tak-sound", "pc": "Main PC", "port": 8830, "https": 18830}
+ ]
+}
