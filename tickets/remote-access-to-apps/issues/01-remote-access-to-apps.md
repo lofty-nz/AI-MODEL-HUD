@@ -1,6 +1,6 @@
 # 01 — Remote Access to Apps
 
-Status: ready-for-agent
+Status: claimed
 Type: feature
 From: Andrew (28 Nov 2026, "most important")
 Blocked by:
@@ -46,3 +46,4 @@ Decided with Andrew (28 Nov):
 - [ ] README / AI Hub guide: how to add an app to remote access
 
 ## Comments
+- 2026-11-28 Coding Console: claimed for an agent run; worktree /home/andrew/Documents/aimon-t01, branch t01
