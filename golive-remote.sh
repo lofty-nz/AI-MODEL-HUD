@@ -14,18 +14,20 @@ STATUS=$(mktemp)
 trap 'rm -f "$STATUS"' EXIT
 
 table() {
-  tailscale serve status --json > "$STATUS"
+  tailscale serve status --json > "$STATUS" || { echo "tailscale serve status failed; nothing changed" >&2; return 1; }
   python3 "$HERE/remote.py" plan "$PC" "$STATUS"
 }
 
 show() {
   printf '\n== Remote access on the %s\n' "$PC"
   printf '%-18s %-8s %-24s %s\n' APP STATE LOCAL "REMOTE (tailnet only)"
-  table | while IFS=$'\t' read -r id do local remote cmd; do
-    case "$do" in
-      add) what="missing" ;; already) what="served" ;; taken) what="TAKEN" ;; *) what="$do" ;;
+  local rows
+  rows=$(table)
+  printf '%s\n' "$rows" | while IFS=$'\t' read -r app state here there cmd; do
+    case "$state" in
+      add) what="missing" ;; already) what="served" ;; taken) what="TAKEN" ;; *) what="$state" ;;
     esac
-    printf '%-18s %-8s %-24s %s\n' "$id" "$what" "$local" "$remote"
+    printf '%-18s %-8s %-24s %s\n' "$app" "$what" "$here" "$there"
   done
   echo "TAKEN = that https port already serves something else; left alone (give the app another port in remote.json)."
 }
@@ -33,10 +35,10 @@ show() {
 live() {
   local rows
   rows=$(table)   # stops here (set -e) if remote.json is refused
-  printf '%s\n' "$rows" | while IFS=$'\t' read -r id do local remote cmd; do
-    [ "$do" = add ] || continue
-    printf '\n== %s: %s -> %s\n' "$id" "$local" "$remote"
-    $cmd
+  printf '%s\n' "$rows" | while IFS=$'\t' read -r app state here there cmd; do
+    [ "$state" = add ] || continue
+    printf '\n== %s: %s -> %s\n' "$app" "$here" "$there"
+    $cmd   # tailscale serve --bg --https=<port> http://127.0.0.1:<port> (numbers only, from remote.py)
   done
   show
 }

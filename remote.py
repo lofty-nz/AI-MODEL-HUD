@@ -82,9 +82,10 @@ def _local_links(p):
 
 
 def never(p, t):
-    """Whether this tile is kept on the PC only: on the list by id, or a local link on a never-remote port."""
+    """Whether this tile is kept on the PC only: on the list by id, or any web link on a never-remote port."""
     ids, ports = _never_sets(t)
-    return p.get("id") in ids or any(_port(u) in ports for u in _local_links(p))
+    urls = [x.get("url") for x in p.get("places") or [] if x.get("kind") == "web"]
+    return p.get("id") in ids or any(_port(u) in ports for u in urls)
 
 
 def _app(p, t):
@@ -106,6 +107,14 @@ def link(p, t):
     return f"https://{host}:{a['https']}" if host else None
 
 
+def served_port(p, t):
+    """The local port the remote link stands in for: its table row's, else the tile's first local link's."""
+    a = _app(p, t)
+    if a:
+        return a["port"]
+    return next((_port(u) or 80 for u in _local_links(p)), None)
+
+
 def pc_of(p, t):
     """The PC a tile's local link is on: its table row, else its program's or container's PC."""
     a = _app(p, t)
@@ -121,13 +130,14 @@ def annotate(items, t):
     out = []
     for p in items:
         q = dict(p)
-        q.pop("remote", None)
+        for k in ("remote", "remote_port"):
+            q.pop(k, None)
         if t is None:
             out.append(q)
             continue
         url = link(p, t)
         if url:
-            q["remote"] = url
+            q["remote"], q["remote_port"] = url, served_port(p, t)
         if never(p, t):
             q["never_remote"] = True
         pc = pc_of(p, t)
@@ -191,14 +201,14 @@ def main(argv):
         print('usage: remote.py plan "<PC name>" <status.json or -> [--table remote.json]', file=sys.stderr)
         return 2
     _, pc, status_file = args
-    if status_file == "-":
-        status = json.load(sys.stdin)
-    else:
-        with open(status_file) as f:
-            status = json.load(f)
     try:
+        if status_file == "-":
+            status = json.load(sys.stdin)
+        else:
+            with open(status_file) as f:
+                status = json.load(f)
         rows = plan(load_table(table), pc, status)
-    except ValueError as e:
+    except (OSError, ValueError) as e:
         print(f"remote.py: {e}", file=sys.stderr)
         return 1
     for r in rows:

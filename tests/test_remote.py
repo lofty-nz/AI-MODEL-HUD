@@ -93,6 +93,10 @@ class RemoteLink(unittest.TestCase):
         self.assertIsNone(remote.link(p, TABLE))
         self.assertTrue(remote.never(p, TABLE))
 
+    def test_never_remote_port_on_a_lan_link_gets_nothing(self):
+        p = {"id": "other-money", "places": [web("http://192.168.50.242:8805/")], "remote": "https://x.ts.net:1"}
+        self.assertIsNone(remote.link(p, TABLE))
+
     def test_tile_without_one_gets_nothing(self):
         self.assertIsNone(remote.link(tile("plain", "http://127.0.0.1:4100/"), TABLE))
 
@@ -104,6 +108,7 @@ class RemoteLink(unittest.TestCase):
         out = remote.annotate(items, TABLE)
         self.assertEqual(out[0]["remote"], "https://main.example.ts.net:18777")
         self.assertEqual(out[0]["remote_pc"], "Main PC")
+        self.assertEqual(out[0]["remote_port"], 8777)
         self.assertNotIn("remote", out[1])
         self.assertTrue(out[1]["never_remote"])
         self.assertEqual(out[1]["remote_pc"], "Main PC")
@@ -239,6 +244,13 @@ class PageChoice(unittest.TestCase):
     def test_door_with_a_path_keeps_the_local_path(self):
         p = {"id": "coding-console", "remote": "https://cc.example.co.nz/", "remote_pc": "Main PC"}
         self.assertEqual(self.choose("http://127.0.0.1:8842/", p, None)["href"], "https://cc.example.co.nz/")
+
+    def test_a_second_local_app_on_the_tile_is_pc_only(self):
+        p = dict(self.P, remote_port=8777)
+        self.assertEqual(self.choose("http://127.0.0.1:8777/", p, None)["href"], "https://main.example.ts.net:18777/")
+        o = self.choose("http://127.0.0.1:9000/", p, None)
+        self.assertIsNone(o["href"])
+        self.assertTrue(o["pcOnly"])
 
     def test_no_remote_link_says_pc_only(self):
         o = self.choose("http://127.0.0.1:8805/", {"id": "money-trail", "remote_pc": "Main PC", "never_remote": True}, None)

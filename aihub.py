@@ -1478,7 +1478,8 @@ class Handler(BaseHTTPRequestHandler):
                     data = projects.load(CFG["docs_dir"])
                     try:   # remote.json: each tile's link for other devices (none at all if it can't be read)
                         table = remote.load_table()
-                    except (OSError, ValueError) as e:
+                        remote.check_table(table)
+                    except (OSError, ValueError, TypeError, KeyError) as e:
                         print(f"aihub: no remote links ({e})", file=sys.stderr)
                         table = None
                     self.send_json({**data, "projects": remote.annotate(data["projects"], table),
