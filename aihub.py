@@ -46,6 +46,7 @@ import card  # noqa: E402
 import checklists  # noqa: E402
 import projects  # noqa: E402
 import quick  # noqa: E402
+import remote  # noqa: E402
 import health  # noqa: E402
 import sysmon  # noqa: E402
 import telegram_hub  # noqa: E402
@@ -1434,6 +1435,7 @@ class Handler(BaseHTTPRequestHandler):
             links = [dict(link, up=LOCAL.links.get(link["url"])) for link in CFG["links"]]
             self.send_json({"self": CFG["name"], "machines": [local_state()] + peers, "links": links,
                             "label_ideas": core.LABEL_IDEAS, "https_url": CFG["https_url"],
+                            "viewer": remote.viewer(self.client_address[0], self.headers, CFG),   # the browser's PC
                             "docs_url": None if CFG["docs_dir"] else CFG["docs_url"], "page": page_version()})
         elif path == "/api/local/doors":
             self.send_json(DOORS.list())
@@ -1474,7 +1476,14 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 try:
                     data = projects.load(CFG["docs_dir"])
-                    self.send_json({**data, "status": PJCHECK.snapshot() if PJCHECK else {},
+                    try:   # remote.json: each tile's link for other devices (none at all if it can't be read)
+                        table = remote.load_table()
+                        remote.check_table(table)
+                    except (OSError, ValueError, TypeError, KeyError) as e:
+                        print(f"aihub: no remote links ({e})", file=sys.stderr)
+                        table = None
+                    self.send_json({**data, "projects": remote.annotate(data["projects"], table),
+                                    "status": PJCHECK.snapshot() if PJCHECK else {},
                                     "hot": quick.hot(CFG["docs_dir"], data=data)})   # Home's Hot row
                 except ValueError as e:
                     self.send_json({"error": str(e)}, 500)

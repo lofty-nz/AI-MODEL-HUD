@@ -2678,11 +2678,37 @@ $("#hm-todo").addEventListener("click", e => {
 });
 
 /* ----- the places a project opens, and what a click on its tile does ----- */
+/* remote-link: begin */
+/* Remote access (remote.py, remote.json): a 127.0.0.1 / localhost link only opens on the PC the app runs on. Opened
+   there (viewer = the PC the hub says the browser is on; a page on localhost when the tile's PC isn't known) the tile
+   keeps it; anywhere else (the phone over Tailscale, the other PC) it uses the tile's remote link with the same path,
+   or says it's PC-only. Every other address is left as it is. tests/test_remote.py runs this in node. */
+function pjWebLink(url, p, viewer, pageHost) {
+  let u;
+  try { u = new URL(url); } catch { return { href: url }; }
+  const loop = h => h === "localhost" || /^127\./.test(h) || h === "[::1]" || h === "::1";
+  if (!loop(u.hostname)) return { href: url };
+  const here = p.remote_pc ? viewer === p.remote_pc : loop(String(pageHost || "").toLowerCase());
+  if (here) return { href: url };
+  const port = +(u.port || (u.protocol === "https:" ? 443 : 80));
+  if (p.remote && (!p.remote_port || p.remote_port === port)) {   // only the link to the app it serves
+    const r = new URL(p.remote);
+    const path = r.pathname !== "/" ? r.pathname : u.pathname;
+    return { href: r.origin + path + (r.pathname !== "/" ? r.search : u.search) + u.hash, remote: true };
+  }
+  const pc = p.remote_pc ? `the ${p.remote_pc}` : "its own PC";
+  return { href: null, pcOnly: true,
+    off: p.never_remote ? `PC only: opens on ${pc} itself (kept off the phone: private money data)` : `PC only: opens on ${pc} itself` };
+}
+/* remote-link: end */
 function pjOptions(p) {
   const out = [];
   for (const pl of p.places || []) {
     if (pl.kind === "web") {
-      out.push({ key: "web:" + pl.url, sec: "browser", icon: "🌐", label: pl.label, detail: pl.url.replace(/^https?:\/\//, "").replace(/\/$/, ""), href: pl.url });
+      const w = pjWebLink(pl.url, p, state?.viewer ?? null, location.hostname);
+      out.push({ key: "web:" + pl.url, sec: "browser", icon: w.remote ? "🔒" : "🌐", label: pl.label,
+        detail: (w.href || pl.url).replace(/^https?:\/\//, "").replace(/\/$/, "") + (w.remote ? " (over Tailscale)" : ""),
+        href: w.href, off: w.off, pcOnly: w.pcOnly });
     } else if (pl.kind === "files") {
       const m = pjMachine(pl.pc), info = m?.projects || {};
       const shared = info.files_url && (info.serve || []).includes(pl.serve);
@@ -2716,7 +2742,10 @@ function pjPrimary(p, all = pjOptions(p)) {
   const kept = key && all.find(o => o.key === key);
   if (kept) return { o: kept, kept: true };
   const main = all.filter(o => o.sec !== "work");
-  const o = main.find(x => !x.off) || main[0];
+  // a web page that's PC-only from here says so, rather than a click starting the program on that PC's screen
+  const ok = main.find(x => !x.off), pcOnly = main.find(x => x.pcOnly);
+  let o = ok || main[0];
+  if (pcOnly && (!ok || ok.sec === "screen")) o = pcOnly;
   return o ? { o, kept: false } : null;
 }
 async function pjGo(o, btn, p) {
@@ -2791,6 +2820,7 @@ function pjTile(p, big, note) {   // note: a line shown instead of "about" (the 
       <span class="tile-about"${note ? ` title="${esc(p.about || "")}"` : ""}>${esc(note || p.about || "")}</span></button>
     <div class="tile-side">
       ${s ? `<span class="tstat ${s.cls}" title="${esc(s.tip || "")}"><span class="dot ${s.cls}"></span>${esc(s.text)}</span>` : ""}
+      ${first?.o.pcOnly && first.o.off ? `<span class="badge off" title="${esc(first.o.off)}">PC ONLY</span>` : ""}
       ${s?.start ? `<button class="pill start" data-pj-start title="Start ${esc(s.start.name)} on the ${esc(s.start.machine)}">Start</button>` : ""}
       ${s?.stop ? `<button class="pill stop" data-pj-stop title="Stop ${esc(s.stop.name)} on the ${esc(s.stop.machine)}">Stop</button>` : ""}
       <button class="tile-info" data-pj-info title="Everywhere it opens, its folders, pin, edit" aria-label="Details for ${esc(p.name)}">i</button>
@@ -2850,8 +2880,8 @@ function pjRender() {
 /* The 2-second readings say which PCs are up, what each offers and how the containers are; redraw only when that changes. */
 function pjStateChanged() {
   const keys = new Set((pj.data?.projects || []).map(p => p.container?.key).filter(Boolean));
-  const sig = JSON.stringify((state?.machines || []).map(m => [m.name, !!m.online, m.projects || null,
-    (m.rows || []).filter(r => keys.has(r.key)).map(r => [r.key, r.state])]));
+  const sig = JSON.stringify([state?.viewer ?? null, ...(state?.machines || []).map(m => [m.name, !!m.online, m.projects || null,
+    (m.rows || []).filter(r => keys.has(r.key)).map(r => [r.key, r.state])])]);
   if (sig === pj.sig) return;
   pj.sig = sig;
   if (pj.data && !$("#view-home").hidden) pjRender();
