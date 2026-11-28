@@ -1,11 +1,14 @@
 #!/usr/bin/python3 -I
 """aidoor: AI Hub's small root helper (security checklist c1).
 
-It does only these things, and only from its own settings file (/etc/aidoor/config.json, which only
-root can change):
+It does only these things, within the limits in its own settings file (/etc/aidoor/config.json, which
+only root can change):
 
-  * opens a "door": makes one of your approved folders appear inside a running AI container, at
-    /doors/<folder>, read-only or read-write, without restarting the container;
+  * opens a "door": makes one of your folders appear inside a running AI container, at /doors/<name>,
+    read-only or read-write, without restarting the container. Only folders inside allow_roots (your
+    home folder, /mnt), never your whole home folder, never a hidden folder (.ssh, .config…), never one
+    reached through a link, and never anything on the "deny" list (folders holding other programs' keys
+    and data) or a folder that contains one;
   * closes a door (the folder disappears from the container straight away);
   * restarts this PC, and sets the PCIe slot speed cap (AI Hub's Restart and PCIe buttons).
 
@@ -18,10 +21,10 @@ mount), so files it writes are yours, not root's. Doors are mounts, so a restart
 Every open and close goes to /var/log/aidoor.log. Install with install-aidoor.sh.
 
   aidoor list [--json]
-  aidoor open <container> <folder> ro|rw [--until EPOCH] [--by TEXT]
-  aidoor close <container> <folder> [--by TEXT] [--reason TEXT]
+  aidoor open <container> </full/path/to/folder> ro|rw [--until EPOCH] [--by TEXT] [--name NAME]
+  aidoor close <container> <name> [--by TEXT] [--reason TEXT]
   aidoor expire                          close the doors whose time is up
-  aidoor approve <path> [--id ID] [--label TEXT]     (you, with sudo: add a folder to the list)
+  aidoor approve <path> [--id ID] [--label TEXT]     (older way: a saved folder, opened by its id)
   aidoor unapprove <id>
   aidoor add-container <name> [--label TEXT] [--uid N]
   aidoor reboot [--force]
@@ -29,6 +32,7 @@ Every open and close goes to /var/log/aidoor.log. Install with install-aidoor.sh
   aidoor can reboot
 """
 import fcntl
+import glob
 import json
 import os
 import re
@@ -65,6 +69,7 @@ def load_config():
     cfg.setdefault("containers", {})
     cfg.setdefault("folders", {})
     cfg.setdefault("pcie_ports", [])
+    cfg.setdefault("deny", [])   # folders (globs allowed) that never get doors, nor any folder containing one
     cfg.setdefault("reboot", False)
     return cfg
 
@@ -166,7 +171,26 @@ def check_path(cfg, path):
     door_root = os.path.realpath(cfg["door_root"])
     if real == door_root or real.startswith(door_root + "/"):
         raise Refused("That's inside the doors folder itself")
+    for d in denied(cfg):
+        if real == d or real.startswith(d + "/"):
+            raise Refused(f"{real} can't be shared: it's inside {d}, which holds other programs' keys or data")
+        if d.startswith(real + "/"):
+            raise Refused(f"{real} can't be shared: it contains {d}, which holds other programs' keys or data. "
+                          "Choose a folder further in.")
     return real
+
+
+def denied(cfg):
+    """The deny list with its globs filled in, as real paths."""
+    out = set()
+    for pat in cfg["deny"]:
+        for p in glob.glob(pat) or [pat]:
+            out.add(os.path.realpath(p))
+    return sorted(out)
+
+
+def door_name(path):
+    return re.sub(r"[^a-z0-9_.-]+", "-", os.path.basename(path).lower()).strip("-.")[:50] or "folder"
 
 
 # ---------------------------------------------------------------------------------------- commands
@@ -181,7 +205,8 @@ def cmd_list(cfg, as_json):
             if p in mt:
                 meta = state.get(f"{c}/{f}", {})
                 folder = cfg["folders"].get(f, {})
-                doors.append({"container": c, "folder": f, "label": folder.get("label", f), "path": folder.get("path", ""),
+                path = meta.get("path") or folder.get("path", "")
+                doors.append({"container": c, "folder": f, "label": folder.get("label") or os.path.basename(path) or f, "path": path,
                               "mode": "ro" if mt[p].split(",")[0] == "ro" else "rw",
                               "until": meta.get("until"), "opened": meta.get("opened"), "by": meta.get("by", "")})
             else:
@@ -197,7 +222,8 @@ def cmd_list(cfg, as_json):
     if changed:
         save_state(state)
     data = {"containers": cfg["containers"], "folders": cfg["folders"], "doors": doors, "log": read_log(),
-            "door_root": root, "reboot": bool(cfg["reboot"]), "pcie_ports": cfg["pcie_ports"], "now": int(now)}
+            "door_root": root, "reboot": bool(cfg["reboot"]), "pcie_ports": cfg["pcie_ports"], "now": int(now),
+            "allow_roots": cfg["allow_roots"], "deny": denied(cfg), "owner_uid": cfg["owner_uid"]}
     if as_json:
         print(json.dumps(data, ensure_ascii=False))
     else:
@@ -208,18 +234,29 @@ def cmd_list(cfg, as_json):
             print("No doors open.")
 
 
-def cmd_open(cfg, c, f, mode, until, by):
+def cmd_open(cfg, c, target, mode, until, by, name=None):
     if c not in cfg["containers"]:
         raise Refused(f"{c} isn't a container that may have doors")
-    if f not in cfg["folders"]:
-        raise Refused(f"{f} isn't an approved folder")
+    if target.startswith("/"):        # a folder chosen in AI Hub's folder browser
+        path = check_path(cfg, target)
+        f = name or door_name(path)
+        if not NAME_RE.match(f):
+            raise Refused("Door names may use a-z, 0-9, dot, dash and underscore")
+    elif target in cfg["folders"]:    # the older way: a saved folder's id
+        f, path = target, None
+    else:
+        raise Refused(f"{target} isn't a folder (give its full path)")
     if mode not in ("ro", "rw"):
         raise Refused("Choose ro (read-only) or rw (read-write)")
     if until is not None and until <= time.time():
         raise Refused("That time has already passed")
     root = cfg["door_root"]
-    door = os.path.join(root, c, f)
     state, mt = load_state(), mounts()
+    if path:   # the same name already used for another folder in this container: number it
+        base, n = f, 2
+        while os.path.join(root, c, f) in mt and state.get(f"{c}/{f}", {}).get("path") != path:
+            f, n = f"{base[:46]}-{n}", n + 1
+    door = os.path.join(root, c, f)
     if door in mt:
         now_mode = "ro" if mt[door].split(",")[0] == "ro" else "rw"
         if now_mode != mode:
@@ -229,9 +266,10 @@ def cmd_open(cfg, c, f, mode, until, by):
         log("extend", container=c, folder=f, mode=mode, until=until, by=by)
         print("Already open; its time is updated")
         return
-    path = check_path(cfg, cfg["folders"][f]["path"])
-    if path != cfg["folders"][f]["path"]:
-        raise Refused("The approved folder has moved or become a link; approve it again")
+    if path is None:
+        path = check_path(cfg, cfg["folders"][f]["path"])
+        if path != cfg["folders"][f]["path"]:
+            raise Refused("The saved folder has moved or become a link")
     # Hold the folder open, so it can't be swapped for a link between the check and the mount.
     fd = os.open(path, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -262,10 +300,10 @@ def cmd_open(cfg, c, f, mode, until, by):
     if not opts or (mode == "ro" and opts.split(",")[0] != "ro"):
         cmd_close(cfg, c, f, by, "check failed")
         raise Refused("The door didn't come out as asked, so it was closed again")
-    state[f"{c}/{f}"] = {"mode": mode, "until": until, "opened": int(time.time()), "by": by}
+    state[f"{c}/{f}"] = {"mode": mode, "until": until, "opened": int(time.time()), "by": by, "path": path}
     save_state(state)
     log("open", container=c, folder=f, path=path, mode=mode, until=until, by=by)
-    print(f"Opened {cfg['folders'][f].get('label', f)} for {cfg['containers'][c].get('label', c)} ({'read-only' if mode == 'ro' else 'read-write'})")
+    print(f"Opened {path} for {cfg['containers'][c].get('label', c)} at /doors/{f} ({'read-only' if mode == 'ro' else 'read-write'})")
 
 
 def cmd_close(cfg, c, f, by, reason=""):
@@ -384,8 +422,8 @@ def main(argv):
         if cmd == "list":
             cmd_list(cfg, "--json" in args)
         elif cmd == "open" and len(args) >= 3:
-            until = opt(args, "--until")
-            cmd_open(cfg, args[0], args[1], args[2], int(until) if until else None, by)
+            until, name = opt(args, "--until"), opt(args, "--name")
+            cmd_open(cfg, args[0], args[1], args[2], int(until) if until else None, by, name)
         elif cmd == "close" and len(args) >= 2:
             reason = opt(args, "--reason", "")
             cmd_close(cfg, args[0], args[1], by, reason)
