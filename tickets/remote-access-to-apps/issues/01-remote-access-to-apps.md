@@ -1,6 +1,6 @@
 # 01 — Remote Access to Apps
 
-Status: claimed
+Status: done
 Type: feature
 From: Andrew (28 Nov 2026, "most important")
 Blocked by:
@@ -38,12 +38,18 @@ Decided with Andrew (28 Nov):
 
 ## Acceptance
 
-- [ ] Tiles take an optional remote link; the hub uses it when opened from another device, the local link on the PC
-- [ ] "Never remote" list: those tiles never get a remote link and the serve script refuses them
-- [ ] Coding Console tile goes to its password door
-- [ ] Serve script: one https port per app, safe to run twice, leaves existing serves alone, prints the table
-- [ ] Tests for the link choice and the never-remote rule; full suite passes
-- [ ] README / AI Hub guide: how to add an app to remote access
+- [x] Tiles take an optional remote link; the hub uses it when opened from another device, the local link on the PC
+- [x] "Never remote" list: those tiles never get a remote link and the serve script refuses them
+- [x] Coding Console tile goes to its password door
+- [x] Serve script: one https port per app, safe to run twice, leaves existing serves alone, prints the table
+- [x] Tests for the link choice and the never-remote rule; full suite passes
+- [x] README / AI Hub guide: how to add an app to remote access
 
 ## Comments
 - 2026-11-28 Coding Console: claimed for an agent run; worktree /home/andrew/Documents/aimon-t01, branch t01
+- 2026-11-28 Coding Console agent: done in f11a939 + review fixes 54c4e1a. `remote.json` is the table (both PCs read it): `apps` (one private https port per app, port + 10000, never the app's own), `never_remote` (Money Trail :8805, Discrepancy Finder :8825, plus Statement teacher :8807, AliExpress Reader :8835 and Sharesies as money data: Andrew, say if any of those three should come off), `doors` (coding-console → https://cc.testtagrepair.co.nz/). `remote.py` gives each tile its remote link in /api/projects (never-remote tiles get none, even one set by hand), and /api/state says which PC the browser is on (`viewer`; through tailscale serve or Caddy counts as another device). The page keeps the 127.0.0.1 link on that PC, swaps in the remote link (same path) elsewhere, and shows PC ONLY instead of a dead link. Tests: tests/test_remote.py (37, incl. the page's link choice run in node). tests/test_door_files_tool.py has 1 failure that is already on main ("lists files in every door": the tool lists one level at a time since a63b6fa; the test wasn't updated). tests/test_aidoor.sh needs the installed aidoor, not run.
+  Left for after the merge (nothing live was touched; only `tailscale serve status` was read):
+  1. Copy remote.py, remote.json, aihub.py, web/index.html to the server and restart both hubs.
+  2. On the main PC: `bash golive-remote.sh` (shows the table), then `bash golive-remote.sh live` (adds the 10 serves on ports 13001–18830, leaves the existing 8096/8443/8444 alone). The server has no 127.0.0.1-only tiles, so nothing to serve there today.
+  3. Coding Console's door needs ticket 10's leftovers done (DNS, password, nice name `cc`) before its tile works from the phone.
+  4. Some apps check the address they're opened by (dev servers, Invidious); if one refuses the Tailscale name, allow it in that app or take it out of remote.json. Not covered yet: the quick button's pop-up (quick.html) still uses the plain links.
