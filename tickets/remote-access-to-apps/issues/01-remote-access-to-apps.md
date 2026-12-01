@@ -5,6 +5,7 @@ Verified: 2026-12-01 Andrew
 Type: feature
 From: Andrew (28 Nov 2026, "most important")
 Blocked by:
+Archived: 2026-12-01 Andrew
 
 ## Andrew's idea (Coding Console, 2026-11-28)
 
@@ -56,3 +57,4 @@ Decided with Andrew (28 Nov):
   4. Some apps check the address they're opened by (dev servers, Invidious); if one refuses the Tailscale name, allow it in that app or take it out of remote.json. Not covered yet: the quick button's pop-up (quick.html) still uses the plain links.
 - 2026-11-28 17:25 orchestrator: LIVE. remote.py/remote.json/aihub.py/web/index.html copied to the server (backups *.bak-20261128-remote), both hubs restarted, `golive-remote.sh live` added the 10 main-PC serves (14100-18830), old 8096/8443/8444 kept. Sushi Rain answers 403 over Tailscale (checks its address); Code Lens 502 when not running. Coding Console tile waits on ticket 10 cc DNS.
 - 2026-12-01 Andrew (Coding Console): ✔ Verified working
+- 2026-12-01 Andrew (Coding Console): archived this ticket (🗄 Archive)
