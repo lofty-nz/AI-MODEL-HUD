@@ -6,6 +6,7 @@ Type: feature
 From: Andrew (28 Nov 2026, "most important")
 Blocked by:
 Archived: 2026-12-01 Andrew
+Number: 30-RA-01
 
 ## Andrew's idea (Coding Console, 2026-11-28)
 
