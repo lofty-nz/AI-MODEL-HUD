@@ -358,7 +358,9 @@ class Health:
         now = time.time()
         for name in out.split():
             since = self.log_since.get(name, now - 3600)   # on first look, the last hour
-            o, e = run(["docker", "logs", "--since", str(int(since)), name], timeout=15)
+            # --tail: Docker's json-file logs are read from the END, not parsed whole every 30 s (the 300 MB Ollama
+            # logs kept dockerd at ~1 CPU core on the server, found 6 Dec 2026). Ollama writes ~70 lines per 30 s.
+            o, e = run(["docker", "logs", "--tail", "1000", "--since", str(int(since)), name], timeout=15)
             self.log_since[name] = now
             for line in (o + "\n" + e).splitlines():
                 for i, (pattern, *_rest) in enumerate(LOG_PATTERNS):
