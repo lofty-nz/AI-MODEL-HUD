@@ -313,6 +313,31 @@ class Keeper:
     # ---- asking for the card ---------------------------------------------------------------------
 
     def claim(self, want, who="?", evict=True):
+        """An Ollama model asked for while the Ollama container is stopped: start the container first (same rules,
+        same evict), answering "working" until it's up; the caller asks again and then gets the model. Added 6 Dec
+        2026: the container had sat stopped for 2 days and every Ollama ask failed (TTR photos, Chook stream)."""
+        if want.startswith("ollama:"):
+            with self.lock:
+                rows = self._rows()
+                start_ollama = (want not in rows and "docker:ollama" in rows
+                                and rows["docker:ollama"].get("state") != "on")
+                listing = ((self.job or {}).get("want") == "docker:ollama"   # still finishing the start
+                           or (want not in rows and rows.get("docker:ollama", {}).get("state") == "on"
+                               and time.time() - getattr(self, "ollama_started_at", 0) < 60))
+            if listing:   # just started: its models aren't in the row list yet
+                return {"state": "working", "msg": "Ollama is starting on the main PC…"}
+            if start_ollama:
+                ans = self._claim("docker:ollama", who, evict)
+                if ans.get("state") in ("working", "ready"):
+                    self.ollama_started_at = time.time()
+                if ans.get("state") == "ready":
+                    ans = {"state": "working", "msg": "Ollama has started; ask again for the model"}
+                elif ans.get("state") == "working":
+                    ans = dict(ans, msg="Starting Ollama on the main PC…")
+                return ans
+        return self._claim(want, who, evict)
+
+    def _claim(self, want, who="?", evict=True):
         with self.lock:
             rows = self._rows()
             row = rows.get(want)
