@@ -177,6 +177,14 @@ main { max-width: 1400px; margin: 0 auto; padding: 16px; }
 /* Docs */
 .docs { display: grid; grid-template-columns: 340px minmax(0, 1fr); gap: 16px; align-items: start; }
 .doc-list { background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 10px; position: sticky; top: 70px; max-height: calc(100vh - 90px); overflow: auto; }
+.docs.side-off { grid-template-columns: 44px minmax(0, 1fr); }
+.docs.side-off .doc-list > :not(.side-tog) { display: none; }
+.docs.side-off .doc-list { padding: 6px; }
+.docs.side-off .prose { max-width: 1200px; }
+.side-tog { display: flex; align-items: center; gap: 6px; width: 100%; margin: 0 0 6px; padding: 5px 8px; border: 1px solid var(--line); border-radius: 10px;
+  background: var(--panel-2); color: var(--muted); font: inherit; font-size: 12px; cursor: pointer; }
+.side-tog:hover { color: var(--text); border-color: var(--faint); }
+.docs.side-off .side-tog { justify-content: center; padding: 8px 0; margin: 0; font-size: 15px; }
 .doc-list input { width: 100%; padding: 8px 10px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel-2); color: var(--text); font: inherit; margin-bottom: 6px; }
 .doc-group { margin: 12px 6px 4px; }
 .doc { display: block; width: 100%; text-align: left; background: none; border: 0; border-radius: 10px; padding: 8px 10px; cursor: pointer; }
@@ -726,6 +734,7 @@ button.hm-pc:hover, button.hm-pc:focus-visible { border-color: var(--faint); out
   <section class="view" id="view-docs" hidden>
     <div class="docs">
       <div class="doc-list">
+        <button class="side-tog" type="button" title="Hide the list so the document fills the page">◀ Hide list</button>
         <input type="search" id="doc-search" placeholder="Search docs, tags and comments" aria-label="Search docs">
         <div class="doc-tools">
           <select id="doc-imp" aria-label="Show"><option value="">All docs</option><option value="high">Important only</option><option value="commented">With comments</option></select>
@@ -742,6 +751,7 @@ button.hm-pc:hover, button.hm-pc:focus-visible { border-color: var(--faint); out
   <section class="view" id="view-guides" hidden>
     <div class="docs">
       <div class="doc-list">
+        <button class="side-tog" type="button" title="Hide the list so the guide fills the page">◀ Hide list</button>
         <input type="search" id="gd-search" placeholder="Search guides" aria-label="Search guides">
         <div id="gd-list"><p class="hint-muted">Loading…</p></div>
         <p class="hint-muted">Every command has a Copy button. A new guide is any doc in the "How-to guides" category (Docs → ＋ Add).</p>
@@ -912,6 +922,22 @@ const DEFAULT_OPTS = { refresh: 2000, stopped: true, models: true, confirm: true
 let opts = { ...DEFAULT_OPTS };
 try { Object.assign(opts, JSON.parse(localStorage.getItem("aihub-opts") || "{}")); } catch (e) {}
 function saveOpts() { try { localStorage.setItem("aihub-opts", JSON.stringify(opts)); } catch (e) {} }
+/* Docs + Guides: ◀ hides the left-hand list so the document gets the whole page (remembered per tab) */
+function sideSet(view, off) {
+  const box = document.querySelector(`#view-${view} .docs`), b = box?.querySelector(".side-tog");
+  if (!box || !b) return;
+  box.classList.toggle("side-off", off);
+  b.textContent = off ? "▶" : "◀ Hide list";
+  b.title = off ? "Show the list" : "Hide the list so the document fills the page";
+  b.setAttribute("aria-expanded", String(!off));
+}
+for (const v of ["docs", "guides"]) {
+  sideSet(v, !!(opts.sideOff || {})[v]);
+  document.querySelector(`#view-${v} .side-tog`)?.addEventListener("click", () => {
+    opts.sideOff = { ...(opts.sideOff || {}), [v]: !(opts.sideOff || {})[v] };
+    saveOpts(); sideSet(v, opts.sideOff[v]);
+  });
+}
 function applyTheme() {
   if (opts.theme === "auto") document.documentElement.removeAttribute("data-theme");
   else document.documentElement.dataset.theme = opts.theme;
