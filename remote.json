@@ -24,6 +24,7 @@
   {"id": "sushi-rain", "pc": "Main PC", "port": 8777, "https": 18777},
   {"id": "code-lens", "pc": "Main PC", "port": 8780, "https": 18780},
   {"id": "artex", "pc": "Main PC", "port": 8787, "https": 18787},
-  {"id": "tak-sound", "pc": "Main PC", "port": 8830, "https": 18830}
+  {"id": "tak-sound", "pc": "Main PC", "port": 8830, "https": 18830},
+  {"id": "tak-control", "pc": "Main PC", "port": 8767, "https": 18767}
  ]
 }

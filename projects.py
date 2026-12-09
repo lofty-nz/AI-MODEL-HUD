@@ -149,6 +149,24 @@ def save(docs_dir, req):
         return {"message": "Saved" if old else "Project added", "id": p["id"]}
 
 
+def set_hidden(docs_dir, req):
+    """{"hidden": {id: true|false, ...}}: the Options tab's Home page switches. Changes only the hidden flags."""
+    want = req.get("hidden")
+    if not isinstance(want, dict) or not want or len(want) > MAX_PROJECTS:
+        raise ValueError("Nothing to change")
+    with LOCK:
+        data = load(docs_dir)
+        by_id = {p.get("id"): p for p in data["projects"]}
+        missing = [k for k in want if k not in by_id]
+        if missing:
+            raise ValueError(f"Not in the list any more (reload the page): {', '.join(missing[:3])}")
+        for k, v in want.items():
+            by_id[k]["hidden"] = bool(v)
+        _write(docs_dir, data)
+    n = len(want)
+    return {"message": f"{n} tile{'s' if n != 1 else ''} updated"}
+
+
 
 class Checker:
     """Asks each project's address whether anything answers, from the hub with the list, so the Home page can

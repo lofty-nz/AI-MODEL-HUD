@@ -38,10 +38,10 @@ import urllib.error
 import aimon_core as core
 
 DEFAULTS = {
-    "users": ["docker:strata", "docker:llama-pd", "docker:comfyui", "docker:acestep", "docker:acestep-api", "docker:chatterbox",
+    "users": ["docker:strata", "docker:llama-pd", "docker:qwen4", "docker:comfyui", "docker:acestep", "docker:acestep-api", "docker:chatterbox",
               "ollama:*"],                                         # rows that need most of the card
     "ignore": ["ollama:bge-m3:latest", "ollama:all-minilm:latest"],  # small ones that fit next to anything
-    "names": {"docker:strata": "Strata", "docker:llama-pd": "Jev", "docker:comfyui": "ComfyUI (FLUX pictures)",
+    "names": {"docker:strata": "Strata", "docker:llama-pd": "Jev", "docker:qwen4": "Qwen4", "docker:comfyui": "ComfyUI (FLUX pictures)",
               "docker:acestep": "ACE-Step (music)", "docker:acestep-api": "ACE-Step music (for Open WebUI)",
               "docker:chatterbox": "Chatterbox (voice)",
               "ollama:qwen3.5:9b-q8_0": "Qwen3.5 vision", "ollama:llama3.2-vision:11b": "Llama 3.2 Vision",
@@ -51,6 +51,7 @@ DEFAULTS = {
                             # grabs the card between the ask and the answer starting
     "free_mb": 2000,        # card memory still in use after making room that's fine (the desktop uses ~600 MB)
     "jev_slots": "http://127.0.0.1:8097/slots",
+    "qwen4_slots": "http://127.0.0.1:8099/slots",   # Qwen4 (llama.cpp, 4 Dec 2026)
     "comfy_queue": "http://127.0.0.1:8188/queue",
     "acestep_stats": "http://127.0.0.1:8001/v1/stats",       # ACE-Step's API: songs queued / being made
     "acestep_key_file": "~/.config/acestep/api.env",
@@ -187,14 +188,24 @@ class Keeper:
 
     def busy(self, rows, holders):
         """Why the card is busy right now, or None. Nothing gets stopped while it is."""
-        strata = rows.get("docker:strata", {}).get("strata")
-        if strata and (strata["busy"] or strata["queued"]):
-            return "Strata is answering a chat" + (f" ({strata['queued']} more waiting)" if strata["queued"] else "")
+        # any Strata container: docker:strata (HotRod, Qwen3.8) and, since 10 Dec 2026, docker:qwen4 (Qwen4 on Strata)
+        for key in ("docker:strata", "docker:qwen4"):
+            strata = rows.get(key, {}).get("strata")
+            if strata and (strata["busy"] or strata["queued"]):
+                who = "Qwen4" if key == "docker:qwen4" else "Strata"
+                return f"{who} is answering a chat" + (f" ({strata['queued']} more waiting)" if strata["queued"] else "")
         if rows.get("docker:llama-pd", {}).get("state") == "on":
             try:
                 slots = core.http_json(self.cfg["jev_slots"], timeout=2) or []
                 if any(s.get("is_processing") for s in slots if isinstance(s, dict)):
                     return "Jev is answering a chat"
+            except (OSError, ValueError):
+                pass
+        if rows.get("docker:qwen4", {}).get("state") == "on":
+            try:
+                slots = core.http_json(self.cfg.get("qwen4_slots", DEFAULTS["qwen4_slots"]), timeout=2) or []
+                if any(s.get("is_processing") for s in slots if isinstance(s, dict)):
+                    return "Qwen4 is answering a chat"
             except (OSError, ValueError):
                 pass
         if rows.get("docker:comfyui", {}).get("state") == "on":

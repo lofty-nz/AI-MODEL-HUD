@@ -1300,7 +1300,7 @@ class Handler(BaseHTTPRequestHandler):
         """The hub that keeps this part (docs, checklists, projects list, Telegram, dictation) when this
         one doesn't. The page then only ever talks to the hub it was opened from."""
         docs = None if CFG["docs_dir"] else CFG["docs_url"]
-        if docs and (path in ("/api/docs", "/api/projects", "/api/projects/save", "/api/checklists",
+        if docs and (path in ("/api/docs", "/api/projects", "/api/projects/save", "/api/projects/hidden", "/api/checklists",
                               "/api/quick", "/api/quick/use")
                      or path.startswith(("/api/docs/", "/docs/", "/api/checklists/"))):
             return docs
@@ -1578,11 +1578,16 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("Say which program (id) or page (url)")
                 self.send_json({"ok": True, **quick.record(CFG["docs_dir"], pid=pid, url=url, how=req.get("how"))})
                 return
-            req = self.body()
+            req = self.body(12 << 20 if self.path == "/api/telegram/send" else 65536)   # room for a photo
             if self.path == "/api/projects/save":
                 if not CFG["docs_dir"]:
                     raise ValueError("This hub doesn't keep the projects list")
                 self.send_json({"ok": True, **projects.save(CFG["docs_dir"], req)})
+                return
+            if self.path == "/api/projects/hidden":   # Options tab: which tiles the Home page shows
+                if not CFG["docs_dir"]:
+                    raise ValueError("This hub doesn't keep the projects list")
+                self.send_json({"ok": True, **projects.set_hidden(CFG["docs_dir"], req)})
                 return
             if self.path == "/api/local/launch":   # Projects tab: start a program or open a folder on this PC's screen
                 self.send_json({"ok": True, "message": projects.launch(CFG, req)})
@@ -1605,8 +1610,15 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError(f"{machine} isn't answering ({getattr(e, 'reason', e)})")
                 return
             if self.path == "/api/telegram/send":    # apps on this PC (TTR) and the Telegram tab's message box
+                photo = None
+                if req.get("photo"):             # base64 JPEG (Chook Fence Watch's pictures)
+                    try:
+                        photo = base64.b64decode(str(req["photo"]), validate=True)
+                    except ValueError:
+                        raise ValueError("photo isn't base64")
                 entry = TG.send(req.get("text"), key=req.get("key"), buttons=req.get("buttons"),
-                                silent=req.get("silent"), source=req.get("source") or "", reply_url=req.get("reply_url"))
+                                silent=req.get("silent"), source=req.get("source") or "", reply_url=req.get("reply_url"),
+                                photo=photo)
                 self.send_json({"ok": True, "id": entry["id"], "warning": entry.get("error", "")})
                 return
             if self.path == "/api/telegram/edit":

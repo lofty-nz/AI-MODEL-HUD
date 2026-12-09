@@ -40,6 +40,8 @@ TOKEN_RE = re.compile(r"^\d+:[\w-]{30,}$")
 KEEP = 300                  # messages kept in the log
 PAIR_S = 30 * 60            # how long a pairing code works
 MAX_TEXT = 4000             # Telegram's limit is 4096
+MAX_CAPTION = 1024          # a photo's caption
+MAX_PHOTO = 8 << 20         # what apps may send as a photo (Telegram takes 10 MB)
 HELP = ("I'm AI Hub's messenger. I'll message you here when something needs you, such as a new lead "
         "in the TTR app; the button under each message opens it. To answer a lead, reply to its message "
         "(or just send your next message), typed or as a 🎤 voice message: say “send” to email the draft, "
@@ -206,9 +208,48 @@ class Telegram:
                 return self._call("sendMessage", **params)["message_id"]
             raise
 
-    def send(self, text, key=None, buttons=None, silent=False, source="", reply_url=None):
+    def _send_photo(self, chat, photo, caption, rows, silent):
+        """sendPhoto (multipart: the Bot API wants the picture as a file part). Caption ≤ 1024."""
+        bound = "aihub%x" % random.getrandbits(64)
+        fields = {"chat_id": str(chat), "caption": caption[:MAX_CAPTION],
+                  "disable_notification": "true" if silent else "false"}
+        if rows:
+            fields["reply_markup"] = json.dumps({"inline_keyboard": rows})
+        body = b"".join(b"--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n"
+                        % (bound.encode(), k.encode(), v.encode()) for k, v in fields.items())
+        body += (b"--%s\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"photo.jpg\"\r\n"
+                 b"Content-Type: image/jpeg\r\n\r\n" % bound.encode()) + photo + b"\r\n--%s--\r\n" % bound.encode()
+        req = urllib.request.Request(f"{API}/bot{self.cfg['token']}/sendPhoto", body,
+                                     {"Content-Type": "multipart/form-data; boundary=" + bound})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                res = json.load(r)
+        except urllib.error.HTTPError as e:
+            try:
+                res = json.load(e)
+            except ValueError:
+                raise TelegramError(f"Telegram answered {e.code}")
+        except (OSError, ValueError) as e:
+            raise TelegramError(f"Can't reach Telegram ({e})")
+        if not res.get("ok"):
+            raise TelegramError(res.get("description") or "Telegram said no")
+        return res["result"]["message_id"]
+
+    def _keep_sent_photo(self, entry, photo):
+        """Keep a photo an app sent, so the Telegram tab shows it like the ones you send the bot."""
+        os.makedirs(FILES, mode=0o700, exist_ok=True)
+        name = "out-%s.jpg" % entry["id"]
+        with open(os.open(os.path.join(FILES, name), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
+            f.write(photo)
+        stamp = time.strftime("%Y-%m-%d %H.%M", time.localtime(entry["ts"]))
+        entry["files"] = [{"label": f"{entry.get('source') or 'app'} photo {stamp}.jpg", "kind": "photo",
+                           "size": len(photo), "name": name, "show": True}]
+
+    def send(self, text, key=None, buttons=None, silent=False, source="", reply_url=None, photo=None):
         """Message every linked chat. Returns the log entry. A new message with the key of an earlier one
-        is a new message (use edit() to change the old one). reply_url: where answers to it go (see above)."""
+        is a new message (use edit() to change the old one). reply_url: where answers to it go (see above).
+        photo: JPEG bytes (≤ MAX_PHOTO) → sent as a picture with the text as its caption (text over 1024
+        characters, or a photo Telegram refuses, → the text goes as a message of its own)."""
         text = str(text or "").strip()
         reply_url = str(reply_url or "").strip()
         if reply_url and not self.reply_ok(reply_url):
@@ -220,9 +261,19 @@ class Telegram:
         if not self.ready():
             raise ValueError("Telegram isn't set up yet: AI Hub → Telegram tab")
         rows = _clean_buttons(buttons)
+        if photo is not None and (not isinstance(photo, bytes) or not photo.startswith(b"\xff\xd8") or len(photo) > MAX_PHOTO):
+            raise ValueError("photo must be a JPEG of at most %d MB" % (MAX_PHOTO >> 20))
         sent, errors = [], []
         for c in self.cfg["chats"][:5]:
             try:
+                if photo and len(text) <= MAX_CAPTION:
+                    try:
+                        sent.append([c["id"], self._send_photo(c["id"], photo, text, rows, silent)])
+                        continue
+                    except TelegramError as e:
+                        errors.append(f"photo to {c.get('name') or c['id']}: {e}")
+                elif photo:
+                    self._send_photo(c["id"], photo, "", [], True)
                 sent.append([c["id"], self._send_one(c["id"], text, rows, silent)])
             except TelegramError as e:
                 errors.append(f"{c.get('name') or c['id']}: {e}")
@@ -231,6 +282,11 @@ class Telegram:
                  "refs": sent, "silent": bool(silent)}
         if reply_url:
             entry["reply_url"] = reply_url
+        if photo:
+            try:
+                self._keep_sent_photo(entry, photo)
+            except OSError:
+                pass
         if errors:
             entry["error"] = "; ".join(errors)
         with self.lock:

@@ -514,6 +514,19 @@ main { max-width: 1400px; margin: 0 auto; padding: 16px; }
 .opt .pnow { color: var(--faint); }
 .opt .perr { color: var(--red); }
 .switch { position: relative; width: 46px; height: 26px; flex: none; }
+#home-tiles { grid-column: 1 / -1; }
+.hs-tools { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 0 0 6px; }
+.hs-tools input { flex: 1 1 220px; background: var(--panel-2); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; font: inherit; }
+.hs-grp { border-top: 1px solid var(--line); padding: 10px 0 4px; }
+.hs-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+.hs-head h3 { margin: 0; font-size: 14px; } .hs-head .hint-muted { font-size: 12px; margin-right: auto; }
+.hs-rows { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 250px), 1fr)); gap: 4px 14px; }
+.hs-row { display: flex; align-items: center; gap: 8px; padding: 4px 6px; border-radius: 8px; cursor: pointer; min-width: 0; }
+.hs-row:hover { background: var(--panel-2); }
+.hs-row.off .hs-n, .hs-row.off .hs-ic { opacity: .45; }
+.hs-ic { width: 22px; height: 22px; flex: none; display: grid; place-items: center; font-size: 16px; }
+.hs-ic img { width: 22px; height: 22px; object-fit: contain; }
+.hs-n { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .switch input { opacity: 0; width: 100%; height: 100%; margin: 0; position: absolute; cursor: pointer; z-index: 1; }
 .switch span { position: absolute; inset: 0; border-radius: 999px; background: var(--btn); border: 1px solid var(--line); transition: background .15s; }
 .switch span::after { content: ""; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%; background: var(--text); transition: transform .15s; }
@@ -814,6 +827,12 @@ button.hm-pc:hover, button.hm-pc:focus-visible { border-color: var(--faint); out
         <p class="section-label" style="margin:0 0 4px">Saved on that PC</p>
         <div id="pc-settings-list"><p class="hint-muted">Loading…</p></div>
       </div>
+      <div class="card" id="home-tiles">
+        <h2>Home page tiles</h2>
+        <p class="hint-muted" style="margin:0 0 10px">One switch per program. Off hides its tile on <b>Home</b> (and from the 🔥 Hot row); it still turns up with Home's <b>Show hidden</b> tick. Saved for every browser, on both PCs' hubs.</p>
+        <div class="hs-tools"><input type="search" id="hs-search" placeholder="Find a program…" aria-label="Find a program"><span class="hint-muted" id="hs-count"></span></div>
+        <div id="hs-list"><p class="hint-muted">Loading…</p></div>
+      </div>
       <div class="card" id="login-card">
         <h2>Login</h2>
         <p class="hint-muted" style="margin:0 0 10px">You stay logged in on this browser for 30 days. The hub password is the same on both PCs; change it on the main PC with <code>python3 ~/Documents/aimon/hub_auth.py set-password</code>.</p>
@@ -1103,6 +1122,7 @@ function showView(name) {
   if (name === "telegram") tgLoad(); else clearTimeout(tgTimer);
   if (name === "doors") drLoad(); else clearTimeout(dr.timer);
   if (name === "checks") clLoad(); else clStop();
+  if (name === "options") hsLoad();
 }
 document.querySelectorAll("nav button").forEach(b => b.onclick = () => showView(b.dataset.view));
 
@@ -2630,6 +2650,49 @@ async function pjLoad() {
     if (!pj.data) $("#pj-list").innerHTML = `<p class="hint-muted">Can't load the list: ${esc(err.message)}</p>`;
   } finally { pj.loading = false; }
 }
+
+/* ----- Options → Home page tiles: a switch per tile (off = hidden on Home) ----- */
+async function hsLoad() {
+  if (!pj.data) await pjLoad();
+  if (!pj.data) { $("#hs-list").innerHTML = `<p class="hint-muted">Can't load the list of tiles.</p>`; return; }
+  hsRender();
+}
+function hsRender() {
+  if (!pj.data) return;
+  const all = pj.data.projects, q = $("#hs-search").value.trim().toLowerCase();
+  const groups = [...new Set([...(pj.data.groups || []), ...all.map(p => p.group || "Other")])];
+  let html = "";
+  for (const g of groups) {
+    const list = all.filter(p => (p.group || "Other") === g && (!q || `${p.name} ${p.about || ""}`.toLowerCase().includes(q)));
+    if (!list.length) continue;
+    const on = list.filter(p => !p.hidden).length;
+    html += `<section class="hs-grp"><div class="hs-head"><h3>${esc(g)}</h3><span class="hint-muted">${on} of ${list.length} on</span>
+      <button class="pill plain" data-hs-all="${esc(g)}" data-on="1">All on</button><button class="pill plain" data-hs-all="${esc(g)}" data-on="0">All off</button></div>
+      <div class="hs-rows">${list.map(p => `<label class="hs-row${p.hidden ? " off" : ""}" title="${esc(p.about || "")}"><span class="hs-ic">${pjIcon(p)}</span><span class="hs-n">${esc(p.name)}</span>
+        <span class="switch"><input type="checkbox" role="switch" data-hs="${esc(p.id)}"${p.hidden ? "" : " checked"} aria-label="Show ${esc(p.name)} on Home"><span></span></span></label>`).join("")}</div></section>`;
+  }
+  $("#hs-list").innerHTML = html || `<p class="hint-muted">No program matches.</p>`;
+  const hid = all.filter(p => p.hidden).length;
+  $("#hs-count").textContent = `${all.length - hid} on · ${hid} off`;
+}
+async function hsSave(map) {
+  try {
+    const r = await post((pj.base ?? "") + "api/projects/hidden", { hidden: map });
+    for (const [id, h] of Object.entries(map)) { const p = pjFind(id); if (p) p.hidden = h; }
+    pj.sig = ""; toast(r.message);
+  } catch (err) { toast(err.message, true); }
+  hsRender();
+}
+document.addEventListener("change", e => { const id = e.target.dataset?.hs; if (id) hsSave({ [id]: !e.target.checked }); });
+document.addEventListener("input", e => { if (e.target.id === "hs-search") hsRender(); });
+document.addEventListener("click", e => {
+  const b = e.target.closest("[data-hs-all]");
+  if (!b || !pj.data) return;
+  const hide = b.dataset.on !== "1", q = $("#hs-search").value.trim().toLowerCase(), map = {};
+  for (const p of pj.data.projects)
+    if ((p.group || "Other") === b.dataset.hsAll && !!p.hidden !== hide && (!q || `${p.name} ${p.about || ""}`.toLowerCase().includes(q))) map[p.id] = hide;
+  if (Object.keys(map).length) hsSave(map); else toast("Nothing to change");
+});
 
 /* ----- the PCs at a glance (redrawn with every 2-second reading) ----- */
 function hmHealth() {
