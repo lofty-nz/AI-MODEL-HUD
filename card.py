@@ -38,10 +38,10 @@ import urllib.error
 import aimon_core as core
 
 DEFAULTS = {
-    "users": ["docker:strata", "docker:llama-pd", "docker:qwen4", "docker:comfyui", "docker:acestep", "docker:acestep-api", "docker:chatterbox",
+    "users": ["docker:strata", "docker:llama-pd", "docker:qwen4", "docker:qwen4-uncensored", "docker:comfyui", "docker:acestep", "docker:acestep-api", "docker:chatterbox",
               "ollama:*"],                                         # rows that need most of the card
     "ignore": ["ollama:bge-m3:latest", "ollama:all-minilm:latest"],  # small ones that fit next to anything
-    "names": {"docker:strata": "Strata", "docker:llama-pd": "Jev", "docker:qwen4": "Qwen4", "docker:comfyui": "ComfyUI (FLUX pictures)",
+    "names": {"docker:strata": "Strata", "docker:llama-pd": "Jev", "docker:qwen4": "Qwen4", "docker:qwen4-uncensored": "Qwen4 Uncensored", "docker:comfyui": "ComfyUI (FLUX pictures)",
               "docker:acestep": "ACE-Step (music)", "docker:acestep-api": "ACE-Step music (for Open WebUI)",
               "docker:chatterbox": "Chatterbox (voice)",
               "ollama:qwen3.5:9b-q8_0": "Qwen3.5 vision", "ollama:llama3.2-vision:11b": "Llama 3.2 Vision",
@@ -189,10 +189,10 @@ class Keeper:
     def busy(self, rows, holders):
         """Why the card is busy right now, or None. Nothing gets stopped while it is."""
         # any Strata container: docker:strata (HotRod, Qwen3.8) and, since 10 Dec 2026, docker:qwen4 (Qwen4 on Strata)
-        for key in ("docker:strata", "docker:qwen4"):
+        for key in ("docker:strata", "docker:qwen4", "docker:qwen4-uncensored"):   # + Qwen4 Uncensored (11 Dec 2026)
             strata = rows.get(key, {}).get("strata")
             if strata and (strata["busy"] or strata["queued"]):
-                who = "Qwen4" if key == "docker:qwen4" else "Strata"
+                who = {"docker:qwen4": "Qwen4", "docker:qwen4-uncensored": "Qwen4 Uncensored"}.get(key, "Strata")
                 return f"{who} is answering a chat" + (f" ({strata['queued']} more waiting)" if strata["queued"] else "")
         if rows.get("docker:llama-pd", {}).get("state") == "on":
             try:

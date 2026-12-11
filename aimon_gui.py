@@ -47,6 +47,7 @@ except ImportError:
 CONFIG = os.path.expanduser("~/.config/aimon-gui/settings.json")
 HUB_CONFIG = os.path.expanduser("~/.config/aihub/config.json")   # the card keeper is on where this has "card"
 HUB_KEY = os.path.expanduser("~/.config/aihub/hub.key")
+SCREENS_BIN = os.path.expanduser("~/.local/bin/screens")   # main PC only: 3 screens <-> 2 (TV off)
 STARTED_MARK = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", "aimon-startup-load-done")
 DEFAULTS = {"refresh_s": 2.0, "scale": 1.0, "on_top": True, "x": None, "y": None,
             "startup_load": None,   # row key loaded when the panel starts, such as "ollama:qwen3:14b"
@@ -805,9 +806,6 @@ def draw_panel(cr, w, h, scale, rows, error, memory, pressed, pc=None, collapsed
     cr.set_source_rgb(*(RED if alarm else REMOTE if pc["remote"] else TRACK))
     cr.stroke()
 
-    tw = draw_text(cr, pc["name"].upper(), PAD * k, 18 * k, 15 * k, REMOTE if pc["remote"] else TEXT, bold=True,
-                   centred=False, max_w=130 * k)
-    targets.append((PAD * k, 6 * k, tw, 24 * k, "options"))
     clock_w = draw_text(cr, time.strftime("%H:%M"), w - PAD * k, 18 * k, 15 * k, MUTED, bold=True, right=True)
     ox, oy, ow, oh = w - PAD * k - clock_w - 12 * k - 74 * k, 18 * k - 11 * k, 74 * k, 22 * k
     draw_pill(cr, ox, oy, ow, oh, "OPTIONS", tuple(c * 0.8 for c in BUSY_BTN) if pressed == "options" else BUSY_BTN)
@@ -825,6 +823,33 @@ def draw_panel(cr, w, h, scale, rows, error, memory, pressed, pc=None, collapsed
         colour = (0.20, 0.27, 0.50) if not pc["remote"] else (0.16, 0.36, 0.30)
         draw_pill(cr, sx, oy, sw, oh, label, tuple(c * 0.8 for c in colour) if pressed == "switch" else colour)
         targets.append((sx, oy, sw, oh, "switch"))
+        hx = sx
+    if pc.get("screens"):   # this PC's screens: a two-way radio switch, 3 screens | 2 screens (TV off)
+        seg = 20 * k
+        rx = hx - 6 * k - 2 * seg
+        rounded_rect(cr, rx, oy, 2 * seg, oh, oh / 2)
+        cr.set_source_rgb(*TRACK)
+        cr.fill()
+        for i, n in enumerate((3, 2)):
+            on = pc["screens"] == n
+            x0 = rx + i * seg
+            if on:
+                rounded_rect(cr, x0 + 2 * k, oy + 2 * k, seg - 4 * k, oh - 4 * k, (oh - 4 * k) / 2)
+                cr.set_source_rgb(*(tuple(c * 0.8 for c in GREEN) if pressed == ("screens", n) else GREEN))
+                cr.fill()
+            bw, bh, gap = 4 * k, 6 * k, 1 * k     # n little monitors
+            total = n * bw + (n - 1) * gap
+            bx = x0 + (seg - total) / 2
+            for j in range(n):
+                cr.rectangle(bx + j * (bw + gap), oy + (oh - bh) / 2 - 1 * k, bw, bh)
+            cr.set_source_rgb(*(BG if on else MUTED))
+            cr.fill()
+            targets.append((x0, oy, seg, oh, ("screens", n)))
+        hx = rx
+    # the PC name last, squeezed into whatever the buttons left over
+    tw = draw_text(cr, pc["name"].upper(), PAD * k, 18 * k, 15 * k, REMOTE if pc["remote"] else TEXT, bold=True,
+                   centred=False, max_w=min(130 * k, hx - PAD * k - 2 * k))
+    targets.append((PAD * k, 6 * k, tw, 24 * k, "options"))
     col_w = (w - 3 * PAD * k) / 2
     y = TITLE_H * k
     for left, right in stat_lines(memory):
@@ -1064,6 +1089,9 @@ class App(Gtk.Window):
         self.size = None
         self.cursor = None
         self.collapsed = set()   # group names collapsed down to their header
+        self.screens = None      # 3 or 2 screens on (main PC), None = no screens switch here
+        self.poll_screens()
+        GLib.timeout_add_seconds(5, self.poll_screens)
         self.monitor = Monitor(load_settings(), self.on_update)
         self.monitor.on_alarm = self.on_alarm
         s = self.monitor.settings
@@ -1158,7 +1186,29 @@ class App(Gtk.Window):
         """Which PC the panel shows, and where the switch button goes next (None without other PCs)."""
         m = self.monitor
         return {"name": m.view_name(), "remote": bool(m.view),
-                "next": (m.next_view() or m.me) if m.peers else None}
+                "next": (m.next_view() or m.me) if m.peers else None,
+                "screens": self.screens}
+
+    def poll_screens(self):
+        """How many screens are on (3 or 2), via ~/.local/bin/screens. None hides the switch (no script here)."""
+        if not os.path.exists(SCREENS_BIN):
+            self.screens = None
+            return False
+        try:
+            n = int(subprocess.run([SCREENS_BIN, "status"], capture_output=True, text=True, timeout=3).stdout.strip())
+        except (OSError, ValueError, subprocess.SubprocessError):
+            n = None
+        if n != self.screens:
+            self.screens = n
+            self.queue_draw()
+        return True
+
+    def set_screens(self, n):
+        """Flicks the layout: 3 = TV on, 2 = TV off. xrandr runs off the GTK thread (it can take a second)."""
+        def work():
+            subprocess.run([SCREENS_BIN, str(n)], capture_output=True, timeout=20)
+            GLib.idle_add(self.poll_screens)
+        threading.Thread(target=work, daemon=True).start()
 
     def hit(self, x, y):
         """The first click target under the point, buttons before the rows they sit on."""
@@ -1172,7 +1222,7 @@ class App(Gtk.Window):
 
     def on_motion(self, _, event):
         target = self.hit(event.x, event.y)
-        name = "pointer" if target in ("options", "hub", "hud", "mini", "switch") or (target and target[0] in ("toggle", "open", "label", "group")) else "default"
+        name = "pointer" if target in ("options", "hub", "hud", "mini", "switch") or (target and target[0] in ("toggle", "open", "label", "group", "screens")) else "default"
         if name != self.cursor:
             self.cursor = name
             self.get_window().set_cursor(Gdk.Cursor.new_from_name(self.get_display(), name))
@@ -1196,6 +1246,10 @@ class App(Gtk.Window):
         if target == "hub":
             tooltip.set_text(f"Open the AI Hub web page\n{self.monitor.settings['hub_url']}\n"
                              "Both PCs' models, GPU temperatures and the docs")
+            return True
+        if target and target[0] == "screens":
+            tooltip.set_text(("All 3 screens: TV + Asus + HP" if target[1] == 3 else "2 screens: TV off, Asus + HP")
+                             + ("  (now)" if target[1] == self.screens else "  — click to switch"))
             return True
         if target and target[0] == "group":
             gname = GROUP_NAMES.get(target[1], target[1])
@@ -1237,7 +1291,7 @@ class App(Gtk.Window):
         if event.button != 1:
             return
         self.press_target = self.hit(event.x, event.y)
-        if self.press_target in ("options", "hub", "hud", "mini", "switch") or (self.press_target and self.press_target[0] in ("toggle", "open", "label", "group")):
+        if self.press_target in ("options", "hub", "hud", "mini", "switch") or (self.press_target and self.press_target[0] in ("toggle", "open", "label", "group", "screens")):
             self.pressed = self.press_target
             self.queue_draw()
         else:
@@ -1264,6 +1318,10 @@ class App(Gtk.Window):
             return
         if target[0] == "label":
             GLib.idle_add(self.edit_label, target[1])
+            return
+        if target[0] == "screens":
+            if target[1] != self.screens:
+                self.set_screens(target[1])
             return
         if target[0] == "group":
             self.toggle_group(target[1])
